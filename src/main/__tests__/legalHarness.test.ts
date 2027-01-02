@@ -1078,7 +1078,11 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
       path.join(__dirname, '../../renderer/components/DesktopUpdateButton.tsx'),
       'utf8'
     );
-    const combinedRendererSource = `${appSource}\n${rightPaneSource}\n${settingsModalSource}\n${connectAgentsModalSource}\n${updateButtonSource}`;
+    const reviewMatrixViewSource = fs.readFileSync(
+      path.join(__dirname, '../../renderer/components/ReviewMatrixView.tsx'),
+      'utf8'
+    );
+    const combinedRendererSource = `${appSource}\n${rightPaneSource}\n${settingsModalSource}\n${connectAgentsModalSource}\n${updateButtonSource}\n${reviewMatrixViewSource}`;
 
     for (const step of TOUR_STEPS) {
       expect(step.points.length).toBeGreaterThan(0);
@@ -1121,6 +1125,7 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     expect(combinedText).toContain('Concise');
     expect(combinedText).toContain('Run Peer Review');
     expect(combinedText).toContain('Monthly Budget');
+    expect(combinedText).toContain('Review Matrix');
 
     expect(combinedText.toLowerCase()).not.toContain('quiet');
     expect(combinedText.toLowerCase()).not.toContain('vertically resizable');

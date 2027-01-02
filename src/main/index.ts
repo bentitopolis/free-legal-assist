@@ -4,6 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { LegalDatabase, SecretEncryptor } from './db/database';
 import { LegalAgentLoop } from './agent/LegalAgentLoop';
+import { TabularReviewRunner } from './agent/TabularReviewRunner';
 import { PromptAssembler } from './agent/PromptAssembler';
 import {
   CliAgentDriverManager,
@@ -12,6 +13,9 @@ import {
 import { AncillaryModelManager } from './agent/providers/AncillaryModelManager';
 import {
   exportDocxBuffer,
+  exportReviewMatrixCsv,
+  exportReviewMatrixDocxBuffer,
+  exportReviewMatrixXlsxBuffer,
   parseDocumentBuffer,
   SUPPORTED_IMPORT_EXTENSIONS,
 } from './tools/DocxParser';
@@ -42,15 +46,27 @@ import {
   PracticeAreaId,
   PractitionerProfileId,
   PrivacyRoutingSettings,
+  PromoteReviewRowsResult,
   ResponseStylePreset,
+  ReviewCellConfidence,
+  ReviewMatrix,
+  ReviewMatrixColumn,
+  ReviewMatrixExportFormat,
+  ReviewMatrixRoutingPreference,
+  ReviewMatrixRunScope,
+  ReviewMatrixTemplate,
+  ReviewMatrixTemplateCategory,
   ScannedPdfExtractionResult,
   SystemPromptSettings,
   UpdateMatterPayload,
 } from '../shared/types';
+import { cloneTemplateColumns } from '../shared/reviewMatrixTemplates';
+import { evaluateQuoteFidelity } from '../shared/sourceVerification';
 
 let mainWindow: BrowserWindow | null = null;
 let db: LegalDatabase;
 let agentLoop: LegalAgentLoop;
+let tabularReviewRunner: TabularReviewRunner;
 let folderWatcher: MatterFolderWatcher;
 const scannedPdfExtractor = new ScannedPdfExtractor();
 let updaterService: DesktopUpdaterService;
@@ -201,6 +217,8 @@ function buildBootstrapState(): AppBootstrapState {
     recentRoutingLogs: db.listRoutingDebugLogs(activeMatterId || undefined, 20),
     ancillaryModelRegistry,
     usageSummary: db.getUsageSpendSummary(activeMatterId),
+    reviewMatrices: activeMatterId ? db.listReviewMatrices(activeMatterId) : [],
+    reviewMatrixTemplates: db.listReviewMatrixTemplates(),
   };
 }
 
@@ -1115,6 +1133,290 @@ function registerIpcHandlers(): void {
     }
   );
 
+  // --- Multi-Document Tabular Review Matrix IPC (Issue #20) ---
+  ipcMain.handle(
+    'legal:create-review-matrix',
+    async (
+      _event,
+      payload: {
+        matterId: string;
+        name: string;
+        description?: string;
+        templateId?: string;
+        documentIds?: string[];
+        columns?: ReviewMatrixColumn[];
+        routingPreference?: ReviewMatrixRoutingPreference;
+        overrideProvider?: LLMProviderId;
+        overrideModel?: string;
+      }
+    ): Promise<{ matrix: ReviewMatrix; state: AppBootstrapState }> => {
+      const now = new Date().toISOString();
+      const templates = db.listReviewMatrixTemplates();
+      const selectedTemplate = payload.templateId
+        ? templates.find((t) => t.id === payload.templateId)
+        : undefined;
+      const columns =
+        payload.columns && payload.columns.length > 0
+          ? payload.columns.map((c, idx) => ({
+              id: c.id || `col-${Date.now().toString(36)}-${idx}`,
+              label: c.label.trim() || `Column ${idx + 1}`,
+              prompt: c.prompt.trim(),
+              outputType: c.outputType || 'text',
+              orderIndex: idx,
+            }))
+          : selectedTemplate
+          ? cloneTemplateColumns(selectedTemplate.columns)
+          : [
+              {
+                id: `col-${Date.now().toString(36)}-0`,
+                label: 'Key Finding',
+                prompt: 'Extract the primary factual or legal finding relevant to this matter.',
+                outputType: 'text' as const,
+                orderIndex: 0,
+              },
+            ];
+
+      const matterDocs = db.listDocuments(payload.matterId);
+      const nonDraftIds = matterDocs
+        .filter((d) => d.category !== 'WORK_PRODUCT')
+        .map((d) => d.id);
+      const defaultDocIds =
+        nonDraftIds.length > 0 ? nonDraftIds : matterDocs.map((d) => d.id);
+      const documentIds =
+        payload.documentIds && payload.documentIds.length > 0
+          ? Array.from(new Set(payload.documentIds))
+          : defaultDocIds;
+
+      const matrix: ReviewMatrix = {
+        id: `matrix-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        matterId: payload.matterId,
+        name:
+          payload.name.trim() ||
+          selectedTemplate?.name ||
+          'Document Review Matrix',
+        description: payload.description?.trim() || selectedTemplate?.description,
+        templateId: selectedTemplate?.id,
+        documentIds,
+        columns,
+        cells: [],
+        routingPreference: payload.routingPreference || 'auto_economy',
+        overrideProvider: payload.overrideProvider,
+        overrideModel: payload.overrideModel,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const saved = db.insertReviewMatrix(matrix);
+      return { matrix: saved, state: buildBootstrapState() };
+    }
+  );
+
+  ipcMain.handle(
+    'legal:update-review-matrix',
+    async (
+      _event,
+      payload: {
+        matrixId: string;
+        name?: string;
+        description?: string;
+        documentIds?: string[];
+        columns?: ReviewMatrixColumn[];
+        routingPreference?: ReviewMatrixRoutingPreference;
+        overrideProvider?: LLMProviderId | null;
+        overrideModel?: string | null;
+      }
+    ) => {
+      db.updateReviewMatrix(payload);
+      return buildBootstrapState();
+    }
+  );
+
+  ipcMain.handle(
+    'legal:delete-review-matrix',
+    async (_event, payload: { matrixId: string }) => {
+      tabularReviewRunner.cancelRun(payload.matrixId);
+      db.deleteReviewMatrix(payload.matrixId);
+      return buildBootstrapState();
+    }
+  );
+
+  ipcMain.handle(
+    'legal:save-review-matrix-template',
+    async (
+      _event,
+      payload: {
+        id?: string;
+        name: string;
+        category?: ReviewMatrixTemplateCategory;
+        description?: string;
+        columns: ReviewMatrixColumn[];
+      }
+    ): Promise<{ template: ReviewMatrixTemplate; state: AppBootstrapState }> => {
+      const template = db.saveReviewMatrixTemplate(payload);
+      return { template, state: buildBootstrapState() };
+    }
+  );
+
+  ipcMain.handle(
+    'legal:delete-review-matrix-template',
+    async (_event, payload: { templateId: string }) => {
+      db.deleteReviewMatrixTemplate(payload.templateId);
+      return buildBootstrapState();
+    }
+  );
+
+  ipcMain.handle(
+    'legal:run-review-matrix',
+    async (
+      _event,
+      payload: {
+        matrixId: string;
+        scope?: ReviewMatrixRunScope;
+        documentId?: string;
+        columnId?: string;
+        concurrency?: number;
+        overrideProvider?: LLMProviderId;
+        overrideModel?: string;
+      }
+    ): Promise<{ matrix: ReviewMatrix; state: AppBootstrapState }> => {
+      const matrix = await tabularReviewRunner.runExtraction({
+        ...payload,
+        onProgress: (progressEvent) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('legal:review-matrix-progress', progressEvent);
+          }
+        },
+      });
+      return { matrix, state: buildBootstrapState() };
+    }
+  );
+
+  ipcMain.handle(
+    'legal:pause-review-matrix',
+    async (_event, payload: { matrixId: string }): Promise<{ paused: boolean }> => {
+      return { paused: tabularReviewRunner.pauseRun(payload.matrixId) };
+    }
+  );
+
+  ipcMain.handle(
+    'legal:cancel-review-matrix',
+    async (_event, payload: { matrixId: string }): Promise<{ cancelled: boolean }> => {
+      return { cancelled: tabularReviewRunner.cancelRun(payload.matrixId) };
+    }
+  );
+
+  ipcMain.handle(
+    'legal:update-review-matrix-cell',
+    async (
+      _event,
+      payload: {
+        matrixId: string;
+        documentId: string;
+        columnId: string;
+        value: string;
+        verbatimQuote?: string;
+        pageOrBatesPinpoint?: string;
+        confidence?: ReviewCellConfidence;
+      }
+    ) => {
+      const matrix = db.getReviewMatrix(payload.matrixId);
+      let quoteMatchType;
+      let pageNumber: number | undefined;
+      let batesLabel: string | undefined;
+      if (matrix && payload.verbatimQuote && payload.verbatimQuote.trim().length >= 6) {
+        const doc = db.getDocument(payload.documentId);
+        if (doc) {
+          const fidelity = evaluateQuoteFidelity(
+            payload.verbatimQuote,
+            [doc],
+            doc.id
+          );
+          quoteMatchType = fidelity.matchType;
+          if (fidelity.matchType !== 'NOT_FOUND') {
+            pageNumber = fidelity.pageNumber;
+            batesLabel = fidelity.batesLabel;
+          }
+        }
+      }
+      db.updateReviewMatrixCellManual({
+        ...payload,
+        pageNumber,
+        batesLabel,
+        quoteMatchType,
+      });
+      return buildBootstrapState();
+    }
+  );
+
+  ipcMain.handle(
+    'legal:promote-review-rows-to-timeline',
+    async (
+      _event,
+      payload: {
+        matrixId: string;
+        documentIds?: string[];
+        fallbackDate?: string;
+      }
+    ): Promise<{ result: PromoteReviewRowsResult; state: AppBootstrapState }> => {
+      const result = db.promoteReviewRowsToChronology(payload);
+      return { result, state: buildBootstrapState() };
+    }
+  );
+
+  ipcMain.handle(
+    'legal:export-review-matrix',
+    async (
+      _event,
+      payload: {
+        matrixId: string;
+        format: ReviewMatrixExportFormat;
+      }
+    ): Promise<{ saved: boolean; filePath?: string; byteLength?: number }> => {
+      const matrix = db.getReviewMatrix(payload.matrixId);
+      if (!matrix) {
+        throw new Error('Review Matrix not found.');
+      }
+      const matter = db.getMatter(matrix.matterId);
+      const documents = db.listDocuments(matrix.matterId);
+      const baseName = (matrix.name || 'Review_Matrix')
+        .replace(/[^a-zA-Z0-9-_]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'Review_Matrix';
+      const ext = payload.format;
+      const filterName =
+        ext === 'xlsx'
+          ? 'Excel Workbook (.xlsx)'
+          : ext === 'csv'
+          ? 'CSV Spreadsheet (.csv)'
+          : 'Word Document (.docx)';
+
+      const saveOptions = {
+        title: `Export Review Matrix (${ext.toUpperCase()})`,
+        defaultPath: `${baseName}.${ext}`,
+        filters: [{ name: filterName, extensions: [ext] }],
+      };
+
+      const dialogRes = mainWindow
+        ? await dialog.showSaveDialog(mainWindow, saveOptions)
+        : await dialog.showSaveDialog(saveOptions);
+      if (dialogRes.canceled || !dialogRes.filePath) {
+        return { saved: false };
+      }
+
+      const buf =
+        ext === 'xlsx'
+          ? exportReviewMatrixXlsxBuffer(matrix, documents, matter)
+          : ext === 'csv'
+          ? exportReviewMatrixCsv(matrix, documents, matter)
+          : exportReviewMatrixDocxBuffer(matrix, documents, matter);
+
+      fs.writeFileSync(dialogRes.filePath, buf);
+      return {
+        saved: true,
+        filePath: dialogRes.filePath,
+        byteLength: buf.byteLength,
+      };
+    }
+  );
+
   // --- T3-Style Agent Onboarding, Multi-Account Codex & Setup Terminal IPC ---
   ipcMain.handle('legal:complete-agent-onboarding', async () => {
     db.completeAgentOnboarding();
@@ -1523,6 +1825,7 @@ app.whenReady().then(async () => {
   await db.initialize();
   await AncillaryModelManager.getInstance(db).initialize();
   agentLoop = new LegalAgentLoop(db);
+  tabularReviewRunner = new TabularReviewRunner(db);
   folderWatcher = new MatterFolderWatcher(db);
   updaterService = new DesktopUpdaterService({
     userDataDir,
@@ -1554,6 +1857,7 @@ app.on('before-quit', () => {
     entry.controller.abort();
   }
   activeTurnControllers.clear();
+  tabularReviewRunner?.cancelAllRuns();
   CliAgentDriverManager.stopAllSetupTerminalSessions();
 });
 

@@ -28,10 +28,20 @@ import {
   PractitionerProfile,
   PractitionerProfileId,
   PrivacyRoutingSettings,
+  PromoteReviewRowsResult,
   ProviderConfig,
   ProviderDriverKind,
   ProviderEnvironmentVariable,
+  QuoteMatchType,
   ResponseStylePreset,
+  ReviewCellConfidence,
+  ReviewCellStatus,
+  ReviewMatrix,
+  ReviewMatrixCell,
+  ReviewMatrixColumn,
+  ReviewMatrixRoutingPreference,
+  ReviewMatrixTemplate,
+  ReviewMatrixTemplateCategory,
   RouteTier,
   RoutingDecisionLog,
   SystemPromptSettings,
@@ -72,7 +82,9 @@ import {
   TUTORIAL_SAMPLE_MATTER,
   TUTORIAL_SAMPLE_MATTER_ID,
   TUTORIAL_SAMPLE_MESSAGES,
+  TUTORIAL_SAMPLE_REVIEW_MATRICES,
 } from './tutorialSampleCase';
+import { BUILT_IN_REVIEW_MATRIX_TEMPLATES } from '../../shared/reviewMatrixTemplates';
 
 export interface SecretEncryptor {
   encrypt(plainText: string): string;
@@ -445,6 +457,60 @@ export class LegalDatabase {
         timestamp TEXT NOT NULL,
         log_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS review_matrices (
+        id TEXT PRIMARY KEY,
+        matter_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        template_id TEXT,
+        document_ids_json TEXT NOT NULL,
+        columns_json TEXT NOT NULL,
+        routing_preference TEXT NOT NULL DEFAULT 'auto_economy',
+        override_provider TEXT,
+        override_model TEXT,
+        last_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_review_matrices_matter
+        ON review_matrices (matter_id, updated_at);
+
+      CREATE TABLE IF NOT EXISTS review_matrix_cells (
+        id TEXT PRIMARY KEY,
+        matrix_id TEXT NOT NULL,
+        matter_id TEXT NOT NULL,
+        document_id TEXT NOT NULL,
+        column_id TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT '',
+        verbatim_quote TEXT NOT NULL DEFAULT '',
+        page_number INTEGER,
+        bates_label TEXT,
+        page_or_bates_pinpoint TEXT NOT NULL DEFAULT '',
+        confidence TEXT NOT NULL DEFAULT 'low',
+        quote_match_type TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        error_message TEXT,
+        is_manual_override INTEGER NOT NULL DEFAULT 0,
+        promoted_fact_id TEXT,
+        model_used TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_review_matrix_cells_matrix
+        ON review_matrix_cells (matrix_id, document_id, column_id);
+
+      CREATE TABLE IF NOT EXISTS review_matrix_templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        description TEXT NOT NULL,
+        columns_json TEXT NOT NULL,
+        is_built_in INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Migrate messages table if existing DB had thread_id (which had legacy NOT NULL constraint)
@@ -676,6 +742,28 @@ export class LegalDatabase {
     // Backward-compatible migration: backfill document_pages & document_chunks for existing documents
     this.backfillMissingDocumentPages();
     this.backfillMissingDocumentChunks();
+
+    // Idempotently seed built-in Review Matrix starter templates without overwriting firm templates
+    this.seedBuiltInReviewMatrixTemplates();
+  }
+
+  private seedBuiltInReviewMatrixTemplates(): void {
+    for (const tpl of BUILT_IN_REVIEW_MATRIX_TEMPLATES) {
+      this.db.run(
+        `INSERT OR REPLACE INTO review_matrix_templates (
+          id, name, category, description, columns_json, is_built_in, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+        [
+          tpl.id,
+          tpl.name,
+          tpl.category,
+          tpl.description,
+          JSON.stringify(tpl.columns),
+          tpl.createdAt,
+          tpl.updatedAt,
+        ]
+      );
+    }
   }
 
   private backfillMissingDocumentChunks(): void {
@@ -1090,6 +1178,8 @@ export class LegalDatabase {
       [matterId]
     );
     this.db.run('DELETE FROM documents WHERE matter_id = ?', [matterId]);
+    this.db.run('DELETE FROM review_matrix_cells WHERE matter_id = ?', [matterId]);
+    this.db.run('DELETE FROM review_matrices WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM chronology_facts WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM routing_debug_logs WHERE matter_id = ?', [matterId]);
     this.db.run('DELETE FROM key_value_settings WHERE key = ?', [
@@ -1146,6 +1236,9 @@ export class LegalDatabase {
     }
     for (const msg of TUTORIAL_SAMPLE_MESSAGES) {
       this.insertMessage(msg, false);
+    }
+    for (const matrix of TUTORIAL_SAMPLE_REVIEW_MATRICES) {
+      this.insertReviewMatrix(matrix, false);
     }
     this.setActiveIssueId(TUTORIAL_SAMPLE_MATTER_ID, null, false);
     this.persist();
@@ -1620,6 +1713,7 @@ export class LegalDatabase {
     this.db.run('DELETE FROM document_chunks WHERE document_id = ?', [docId]);
     this.db.run('DELETE FROM document_pages WHERE document_id = ?', [docId]);
     this.db.run('DELETE FROM document_versions WHERE document_id = ?', [docId]);
+    this.db.run('DELETE FROM review_matrix_cells WHERE document_id = ?', [docId]);
     this.db.run('DELETE FROM documents WHERE id = ?', [docId]);
     try {
       const blobsDir = path.join(this.storageDir, 'document_blobs');
@@ -3797,6 +3891,673 @@ export class LegalDatabase {
       monthlyBudgetUSD,
       budgetAlertTriggered,
       budgetPercentUsed,
+    };
+  }
+
+  // --- Tabular Review Matrices, Cells & Firm Templates (Issue #20) ---
+
+  private mapReviewMatrixCellRow(r: Record<string, unknown>): ReviewMatrixCell {
+    const docId = String(r.document_id);
+    return {
+      id: String(r.id),
+      matrixId: String(r.matrix_id),
+      documentId: docId,
+      sourceDocId: docId,
+      columnId: String(r.column_id),
+      value: String(r.value ?? ''),
+      verbatimQuote: String(r.verbatim_quote ?? ''),
+      pageNumber:
+        r.page_number !== null && r.page_number !== undefined
+          ? Number(r.page_number)
+          : undefined,
+      batesLabel: r.bates_label ? String(r.bates_label) : undefined,
+      pageOrBatesPinpoint: String(r.page_or_bates_pinpoint ?? ''),
+      confidence: String(r.confidence || 'low') as ReviewCellConfidence,
+      quoteMatchType: r.quote_match_type
+        ? (String(r.quote_match_type) as QuoteMatchType)
+        : undefined,
+      status: String(r.status || 'pending') as ReviewCellStatus,
+      errorMessage: r.error_message ? String(r.error_message) : undefined,
+      isManualOverride: Boolean(r.is_manual_override),
+      promotedFactId: r.promoted_fact_id ? String(r.promoted_fact_id) : undefined,
+      modelUsed: r.model_used ? String(r.model_used) : undefined,
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  private mapReviewMatrixRow(
+    r: Record<string, unknown>,
+    cells: ReviewMatrixCell[]
+  ): ReviewMatrix {
+    let documentIds: string[] = [];
+    let columns: ReviewMatrixColumn[] = [];
+    try {
+      const parsedDocs = JSON.parse(String(r.document_ids_json || '[]'));
+      if (Array.isArray(parsedDocs)) {
+        documentIds = parsedDocs.map((id) => String(id));
+      }
+    } catch {
+      documentIds = [];
+    }
+    try {
+      const parsedCols = JSON.parse(String(r.columns_json || '[]'));
+      if (Array.isArray(parsedCols)) {
+        columns = (parsedCols as ReviewMatrixColumn[])
+          .map((c, idx) => ({
+            id: String(c.id),
+            label: String(c.label ?? ''),
+            prompt: String(c.prompt ?? ''),
+            outputType: c.outputType || 'text',
+            orderIndex:
+              typeof c.orderIndex === 'number' && Number.isFinite(c.orderIndex)
+                ? c.orderIndex
+                : idx,
+          }))
+          .sort((a, b) => a.orderIndex - b.orderIndex);
+      }
+    } catch {
+      columns = [];
+    }
+    return {
+      id: String(r.id),
+      matterId: String(r.matter_id),
+      name: String(r.name),
+      description: r.description ? String(r.description) : undefined,
+      templateId: r.template_id ? String(r.template_id) : undefined,
+      documentIds,
+      columns,
+      cells,
+      routingPreference:
+        r.routing_preference === 'frontier' ? 'frontier' : 'auto_economy',
+      overrideProvider: r.override_provider
+        ? (String(r.override_provider) as LLMProviderId)
+        : undefined,
+      overrideModel: r.override_model ? String(r.override_model) : undefined,
+      lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  private listReviewMatrixCells(matrixId: string): ReviewMatrixCell[] {
+    const stmt = this.db.prepare(
+      'SELECT * FROM review_matrix_cells WHERE matrix_id = ? ORDER BY document_id ASC, column_id ASC'
+    );
+    stmt.bind([matrixId]);
+    const cells: ReviewMatrixCell[] = [];
+    while (stmt.step()) {
+      cells.push(this.mapReviewMatrixCellRow(stmt.getAsObject() as Record<string, unknown>));
+    }
+    stmt.free();
+    return cells;
+  }
+
+  listReviewMatrices(matterId: string): ReviewMatrix[] {
+    const stmt = this.db.prepare(
+      'SELECT * FROM review_matrices WHERE matter_id = ? ORDER BY updated_at DESC, created_at DESC'
+    );
+    stmt.bind([matterId]);
+    const rows: Record<string, unknown>[] = [];
+    while (stmt.step()) {
+      rows.push(stmt.getAsObject() as Record<string, unknown>);
+    }
+    stmt.free();
+    return rows.map((r) => {
+      const id = String(r.id);
+      return this.mapReviewMatrixRow(r, this.listReviewMatrixCells(id));
+    });
+  }
+
+  getReviewMatrix(matrixId: string): ReviewMatrix | null {
+    const stmt = this.db.prepare('SELECT * FROM review_matrices WHERE id = ? LIMIT 1');
+    stmt.bind([matrixId]);
+    let row: Record<string, unknown> | null = null;
+    if (stmt.step()) {
+      row = stmt.getAsObject() as Record<string, unknown>;
+    }
+    stmt.free();
+    if (!row) return null;
+    return this.mapReviewMatrixRow(row, this.listReviewMatrixCells(matrixId));
+  }
+
+  insertReviewMatrix(matrix: ReviewMatrix, flush = true): ReviewMatrix {
+    const normalizedCols = [...matrix.columns]
+      .sort((a, b) => a.orderIndex - b.orderIndex)
+      .map((c, idx) => ({ ...c, orderIndex: idx }));
+    this.db.run(
+      `INSERT OR REPLACE INTO review_matrices (
+        id, matter_id, name, description, template_id, document_ids_json, columns_json,
+        routing_preference, override_provider, override_model, last_run_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        matrix.id,
+        matrix.matterId,
+        matrix.name,
+        matrix.description ?? null,
+        matrix.templateId ?? null,
+        JSON.stringify(matrix.documentIds),
+        JSON.stringify(normalizedCols),
+        matrix.routingPreference || 'auto_economy',
+        matrix.overrideProvider ?? null,
+        matrix.overrideModel ?? null,
+        matrix.lastRunAt ?? null,
+        matrix.createdAt,
+        matrix.updatedAt,
+      ]
+    );
+    if (Array.isArray(matrix.cells) && matrix.cells.length > 0) {
+      this.upsertReviewMatrixCellsBatch(matrix.cells, matrix.matterId, false);
+    }
+    if (flush) this.persist();
+    return this.getReviewMatrix(matrix.id) ?? { ...matrix, columns: normalizedCols };
+  }
+
+  updateReviewMatrix(
+    payload: {
+      matrixId: string;
+      name?: string;
+      description?: string;
+      documentIds?: string[];
+      columns?: ReviewMatrixColumn[];
+      routingPreference?: ReviewMatrixRoutingPreference;
+      overrideProvider?: LLMProviderId | null;
+      overrideModel?: string | null;
+      lastRunAt?: string;
+    },
+    flush = true
+  ): ReviewMatrix | null {
+    const existing = this.getReviewMatrix(payload.matrixId);
+    if (!existing) return null;
+
+    const nextName = payload.name !== undefined ? payload.name.trim() || existing.name : existing.name;
+    const nextDescription =
+      payload.description !== undefined ? payload.description.trim() || undefined : existing.description;
+    const nextDocIds =
+      payload.documentIds !== undefined
+        ? Array.from(new Set(payload.documentIds.filter(Boolean)))
+        : existing.documentIds;
+    const nextCols =
+      payload.columns !== undefined
+        ? [...payload.columns]
+            .sort((a, b) => a.orderIndex - b.orderIndex)
+            .map((c, idx) => ({ ...c, orderIndex: idx }))
+        : existing.columns;
+    const nextRouting = payload.routingPreference ?? existing.routingPreference;
+    const nextOverrideProvider =
+      payload.overrideProvider === null
+        ? undefined
+        : payload.overrideProvider !== undefined
+        ? payload.overrideProvider
+        : existing.overrideProvider;
+    const nextOverrideModel =
+      payload.overrideModel === null
+        ? undefined
+        : payload.overrideModel !== undefined
+        ? payload.overrideModel
+        : existing.overrideModel;
+    const nextLastRunAt = payload.lastRunAt ?? existing.lastRunAt;
+    const updatedAt = new Date().toISOString();
+
+    this.db.run(
+      `UPDATE review_matrices
+       SET name = ?, description = ?, document_ids_json = ?, columns_json = ?,
+           routing_preference = ?, override_provider = ?, override_model = ?,
+           last_run_at = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        nextName,
+        nextDescription ?? null,
+        JSON.stringify(nextDocIds),
+        JSON.stringify(nextCols),
+        nextRouting,
+        nextOverrideProvider ?? null,
+        nextOverrideModel ?? null,
+        nextLastRunAt ?? null,
+        updatedAt,
+        existing.id,
+      ]
+    );
+
+    // Prune orphaned cells if columns or documents were removed
+    if (payload.columns !== undefined) {
+      const validColIds = new Set(nextCols.map((c) => c.id));
+      for (const cell of existing.cells) {
+        if (!validColIds.has(cell.columnId)) {
+          this.db.run('DELETE FROM review_matrix_cells WHERE id = ?', [cell.id]);
+        }
+      }
+    }
+    if (payload.documentIds !== undefined) {
+      const validDocIds = new Set(nextDocIds);
+      for (const cell of existing.cells) {
+        if (!validDocIds.has(cell.documentId)) {
+          this.db.run('DELETE FROM review_matrix_cells WHERE id = ?', [cell.id]);
+        }
+      }
+    }
+
+    if (flush) this.persist();
+    return this.getReviewMatrix(existing.id);
+  }
+
+  deleteReviewMatrix(matrixId: string, flush = true): void {
+    this.db.run('DELETE FROM review_matrix_cells WHERE matrix_id = ?', [matrixId]);
+    this.db.run('DELETE FROM review_matrices WHERE id = ?', [matrixId]);
+    if (flush) this.persist();
+  }
+
+  upsertReviewMatrixCell(
+    cell: ReviewMatrixCell,
+    matterId: string,
+    flush = true
+  ): ReviewMatrixCell {
+    const id = `${cell.matrixId}::${cell.documentId}::${cell.columnId}`;
+    const effectiveSourceDocId = cell.sourceDocId || cell.documentId;
+    this.db.run(
+      `INSERT OR REPLACE INTO review_matrix_cells (
+        id, matrix_id, matter_id, document_id, column_id, value, verbatim_quote,
+        page_number, bates_label, page_or_bates_pinpoint, confidence, quote_match_type,
+        status, error_message, is_manual_override, promoted_fact_id, model_used, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        cell.matrixId,
+        matterId,
+        effectiveSourceDocId,
+        cell.columnId,
+        cell.value ?? '',
+        cell.verbatimQuote ?? '',
+        cell.pageNumber !== undefined && Number.isFinite(cell.pageNumber)
+          ? Math.round(cell.pageNumber)
+          : null,
+        cell.batesLabel ?? null,
+        cell.pageOrBatesPinpoint ?? '',
+        cell.confidence || 'low',
+        cell.quoteMatchType ?? null,
+        cell.status || 'pending',
+        cell.errorMessage ?? null,
+        cell.isManualOverride ? 1 : 0,
+        cell.promotedFactId ?? null,
+        cell.modelUsed ?? null,
+        cell.updatedAt || new Date().toISOString(),
+      ]
+    );
+    if (flush) this.persist();
+    return { ...cell, id, sourceDocId: effectiveSourceDocId, documentId: effectiveSourceDocId };
+  }
+
+  upsertReviewMatrixCellsBatch(
+    cells: ReviewMatrixCell[],
+    matterId: string,
+    flush = true
+  ): void {
+    if (cells.length === 0) return;
+    for (const cell of cells) {
+      this.upsertReviewMatrixCell(cell, matterId, false);
+    }
+    if (flush) this.persist();
+  }
+
+  updateReviewMatrixCellManual(
+    payload: {
+      matrixId: string;
+      documentId: string;
+      columnId: string;
+      value: string;
+      verbatimQuote?: string;
+      pageOrBatesPinpoint?: string;
+      pageNumber?: number;
+      batesLabel?: string;
+      quoteMatchType?: QuoteMatchType;
+      confidence?: ReviewCellConfidence;
+    },
+    flush = true
+  ): ReviewMatrixCell | null {
+    const matrix = this.getReviewMatrix(payload.matrixId);
+    if (!matrix) return null;
+    const cellId = `${payload.matrixId}::${payload.documentId}::${payload.columnId}`;
+    const existing = matrix.cells.find((c) => c.id === cellId);
+    const updatedCell: ReviewMatrixCell = {
+      id: cellId,
+      matrixId: payload.matrixId,
+      documentId: payload.documentId,
+      sourceDocId: payload.documentId,
+      columnId: payload.columnId,
+      value: payload.value,
+      verbatimQuote:
+        payload.verbatimQuote !== undefined
+          ? payload.verbatimQuote
+          : existing?.verbatimQuote ?? '',
+      pageNumber:
+        payload.pageNumber !== undefined
+          ? payload.pageNumber
+          : existing?.pageNumber,
+      batesLabel:
+        payload.batesLabel !== undefined
+          ? payload.batesLabel
+          : existing?.batesLabel,
+      pageOrBatesPinpoint:
+        payload.pageOrBatesPinpoint !== undefined
+          ? payload.pageOrBatesPinpoint
+          : existing?.pageOrBatesPinpoint ?? '',
+      confidence: payload.confidence ?? existing?.confidence ?? 'high',
+      quoteMatchType:
+        payload.quoteMatchType !== undefined
+          ? payload.quoteMatchType
+          : existing?.quoteMatchType,
+      status: 'completed',
+      errorMessage: undefined,
+      isManualOverride: true,
+      promotedFactId: existing?.promotedFactId,
+      modelUsed: existing?.modelUsed || 'Attorney Manual Override',
+      updatedAt: new Date().toISOString(),
+    };
+    const saved = this.upsertReviewMatrixCell(updatedCell, matrix.matterId, false);
+    this.db.run('UPDATE review_matrices SET updated_at = ? WHERE id = ?', [
+      updatedCell.updatedAt,
+      matrix.id,
+    ]);
+    if (flush) this.persist();
+    return saved;
+  }
+
+  listReviewMatrixTemplates(): ReviewMatrixTemplate[] {
+    const stmt = this.db.prepare(
+      'SELECT * FROM review_matrix_templates ORDER BY is_built_in DESC, updated_at DESC, name ASC'
+    );
+    const templates: ReviewMatrixTemplate[] = [];
+    while (stmt.step()) {
+      const r = stmt.getAsObject() as Record<string, unknown>;
+      let columns: ReviewMatrixColumn[] = [];
+      try {
+        const parsed = JSON.parse(String(r.columns_json || '[]'));
+        if (Array.isArray(parsed)) {
+          columns = (parsed as ReviewMatrixColumn[]).sort(
+            (a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0)
+          );
+        }
+      } catch {
+        columns = [];
+      }
+      templates.push({
+        id: String(r.id),
+        name: String(r.name),
+        category: String(r.category || 'custom') as ReviewMatrixTemplateCategory,
+        description: String(r.description ?? ''),
+        columns,
+        isBuiltIn: Boolean(r.is_built_in),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+      });
+    }
+    stmt.free();
+    return templates;
+  }
+
+  saveReviewMatrixTemplate(
+    payload: {
+      id?: string;
+      name: string;
+      category?: ReviewMatrixTemplateCategory;
+      description?: string;
+      columns: ReviewMatrixColumn[];
+    },
+    flush = true
+  ): ReviewMatrixTemplate {
+    const now = new Date().toISOString();
+    const existingBuiltIn = payload.id
+      ? BUILT_IN_REVIEW_MATRIX_TEMPLATES.some((t) => t.id === payload.id)
+      : false;
+    const id =
+      payload.id && !existingBuiltIn
+        ? payload.id
+        : `tpl-firm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const normalizedCols = [...payload.columns]
+      .sort((a, b) => a.orderIndex - b.orderIndex)
+      .map((col, idx) => ({
+        id: col.id || `tpl-col-${idx}`,
+        label: col.label.trim(),
+        prompt: col.prompt.trim(),
+        outputType: col.outputType,
+        orderIndex: idx,
+      }));
+    const template: ReviewMatrixTemplate = {
+      id,
+      name: payload.name.trim() || 'Firm Review Template',
+      category: payload.category || 'custom',
+      description:
+        payload.description?.trim() || 'Saved reusable firm extraction template.',
+      columns: normalizedCols,
+      isBuiltIn: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.run(
+      `INSERT OR REPLACE INTO review_matrix_templates (
+        id, name, category, description, columns_json, is_built_in, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+      [
+        template.id,
+        template.name,
+        template.category,
+        template.description,
+        JSON.stringify(template.columns),
+        template.createdAt,
+        template.updatedAt,
+      ]
+    );
+    if (flush) this.persist();
+    return template;
+  }
+
+  deleteReviewMatrixTemplate(templateId: string, flush = true): boolean {
+    const stmt = this.db.prepare(
+      'SELECT is_built_in FROM review_matrix_templates WHERE id = ? LIMIT 1'
+    );
+    stmt.bind([templateId]);
+    let exists = false;
+    let isBuiltIn = false;
+    if (stmt.step()) {
+      exists = true;
+      const r = stmt.getAsObject() as Record<string, unknown>;
+      isBuiltIn = Boolean(r.is_built_in);
+    }
+    stmt.free();
+    if (!exists || isBuiltIn) return false;
+    this.db.run('DELETE FROM review_matrix_templates WHERE id = ?', [templateId]);
+    if (flush) this.persist();
+    return true;
+  }
+
+  promoteReviewRowsToChronology(
+    payload: {
+      matrixId: string;
+      documentIds?: string[];
+      fallbackDate?: string;
+    },
+    flush = true
+  ): PromoteReviewRowsResult {
+    const matrix = this.getReviewMatrix(payload.matrixId);
+    if (!matrix) {
+      return {
+        promotedCount: 0,
+        skippedDuplicates: 0,
+        skippedUndated: 0,
+        createdFacts: [],
+      };
+    }
+
+    const docsById = new Map(
+      this.listDocuments(matrix.matterId).map((d) => [d.id, d])
+    );
+    const existingFacts = this.listChronologyFacts(matrix.matterId);
+    const existingFactIds = new Set(existingFacts.map((f) => f.id));
+    const existingSignatures = new Set(
+      existingFacts.map(
+        (f) =>
+          `${f.factDate.trim().toLowerCase()}|${f.sourceCitation.trim().toLowerCase()}|${f.eventDescription.trim().toLowerCase()}`
+      )
+    );
+
+    const targetDocIds =
+      payload.documentIds && payload.documentIds.length > 0
+        ? payload.documentIds.filter((id) => matrix.documentIds.includes(id))
+        : matrix.documentIds;
+
+    const orderedCols = [...matrix.columns].sort(
+      (a, b) => a.orderIndex - b.orderIndex
+    );
+    const dateCols = orderedCols.filter((c) => c.outputType === 'date');
+    const riskCols = orderedCols.filter((c) => c.outputType === 'risk_flag');
+    const isEmptyValue = (v: string): boolean => {
+      const n = v.trim().toLowerCase();
+      return !n || n === 'not found' || n === 'n/a' || n === 'none specified' || n === 'unknown';
+    };
+
+    const normalizeFactDate = (raw: string): string => {
+      const trimmed = raw.trim();
+      const isoMatch = /\b(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?)\b/.exec(
+        trimmed
+      );
+      if (isoMatch) return isoMatch[1];
+      const parsed = Date.parse(trimmed);
+      if (!Number.isNaN(parsed) && /[A-Za-z]|\//.test(trimmed)) {
+        return new Date(parsed).toISOString().slice(0, 10);
+      }
+      return trimmed.slice(0, 40);
+    };
+
+    let promotedCount = 0;
+    let skippedDuplicates = 0;
+    let skippedUndated = 0;
+    const createdFacts: ChronologyFact[] = [];
+
+    for (const docId of targetDocIds) {
+      const doc = docsById.get(docId);
+      const rowCells = matrix.cells.filter(
+        (c) => c.documentId === docId && c.status === 'completed'
+      );
+      if (rowCells.length === 0) {
+        skippedUndated++;
+        continue;
+      }
+
+      // Skip if row is already linked to a live chronology_fact
+      const existingPromotedId = rowCells.find(
+        (c) => c.promotedFactId && existingFactIds.has(c.promotedFactId)
+      )?.promotedFactId;
+      if (existingPromotedId) {
+        skippedDuplicates++;
+        continue;
+      }
+
+      const cellByCol = new Map(rowCells.map((c) => [c.columnId, c]));
+      let rawDate = '';
+      for (const dCol of dateCols) {
+        const val = cellByCol.get(dCol.id)?.value?.trim() || '';
+        if (!isEmptyValue(val)) {
+          rawDate = val;
+          break;
+        }
+      }
+      if (!rawDate && payload.fallbackDate) {
+        rawDate = payload.fallbackDate;
+      }
+      if (!rawDate) {
+        // Check if any cell text contains an ISO date
+        for (const c of rowCells) {
+          const hit = /\b(\d{4}-\d{2}-\d{2})\b/.exec(c.value || '');
+          if (hit) {
+            rawDate = hit[1];
+            break;
+          }
+        }
+      }
+      if (!rawDate) {
+        skippedUndated++;
+        continue;
+      }
+
+      const factDate = normalizeFactDate(rawDate);
+      const summaryParts: string[] = [];
+      const uniquePinpoints = new Set<string>();
+      for (const col of orderedCols) {
+        const cell = cellByCol.get(col.id);
+        if (!cell) continue;
+        if (!isEmptyValue(cell.value)) {
+          summaryParts.push(`${col.label}: ${cell.value.trim()}`);
+        }
+        if (cell.pageOrBatesPinpoint?.trim()) {
+          uniquePinpoints.add(cell.pageOrBatesPinpoint.trim());
+        } else if (cell.batesLabel?.trim()) {
+          uniquePinpoints.add(cell.batesLabel.trim());
+        }
+      }
+
+      const docTitle = doc?.title || doc?.fileName || docId;
+      const rawDesc =
+        summaryParts.length > 0
+          ? `${docTitle} — ${summaryParts.join('; ')}`
+          : docTitle;
+      const eventDescription =
+        rawDesc.length > 360 ? `${rawDesc.slice(0, 357).trimEnd()}...` : rawDesc;
+
+      const sourceCitation =
+        uniquePinpoints.size > 0
+          ? Array.from(uniquePinpoints).slice(0, 4).join('; ')
+          : doc?.batesRange || docTitle;
+
+      const signature = `${factDate.trim().toLowerCase()}|${sourceCitation.trim().toLowerCase()}|${eventDescription.trim().toLowerCase()}`;
+      if (existingSignatures.has(signature)) {
+        skippedDuplicates++;
+        continue;
+      }
+
+      const hasDisputedRisk = riskCols.some((rCol) => {
+        const val = (cellByCol.get(rCol.id)?.value || '').toLowerCase();
+        return /\b(high|contradict|dispute|inconsisten|flag|critical)\b/.test(val);
+      });
+      const needsCorroboration = rowCells.some(
+        (c) => c.confidence === 'low' || c.quoteMatchType === 'NOT_FOUND'
+      );
+      const status: ChronologyFact['status'] = hasDisputedRisk
+        ? 'DISPUTED'
+        : needsCorroboration
+        ? 'NEEDS_CORROBORATION'
+        : 'UNDISPUTED';
+
+      const newFact: ChronologyFact = {
+        id: `fact-mx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        matterId: matrix.matterId,
+        factDate,
+        eventDescription,
+        sourceCitation,
+        status,
+        createdAt: new Date().toISOString(),
+      };
+      this.insertChronologyFact(newFact, false);
+      existingFactIds.add(newFact.id);
+      existingSignatures.add(signature);
+      createdFacts.push(newFact);
+      promotedCount++;
+
+      // Link promotedFactId back onto the row's cells
+      for (const cell of rowCells) {
+        this.db.run(
+          'UPDATE review_matrix_cells SET promoted_fact_id = ? WHERE id = ?',
+          [newFact.id, cell.id]
+        );
+      }
+    }
+
+    if (flush && promotedCount > 0) {
+      this.persist();
+    }
+    return {
+      promotedCount,
+      skippedDuplicates,
+      skippedUndated,
+      createdFacts,
     };
   }
 }

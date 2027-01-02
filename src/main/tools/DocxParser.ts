@@ -5,7 +5,10 @@ import {
   DocxComment,
   DocxTrackedChange,
   ExportDocxPayload,
+  Matter,
+  MatterDocument,
   ParsedDocumentPage,
+  ReviewMatrix,
 } from '../../shared/types';
 import {
   deriveDocumentPagesFromContent,
@@ -3208,6 +3211,27 @@ export function exportDocxBuffer(payload: ExportDocxPayload): Buffer {
     return { cleanText: rawLine };
   };
 
+  const splitMarkdownTableRow = (rowLine: string): string[] => {
+    const inner = rowLine.trim().slice(1, -1);
+    const cells: string[] = [];
+    let current = '';
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '\\' && inner[i + 1] === '|') {
+        current += '|';
+        i++;
+      } else if (inner[i] === '|') {
+        cells.push(current.trim());
+        current = '';
+      } else {
+        current += inner[i];
+      }
+    }
+    cells.push(current.trim());
+    return cells;
+  };
+
+  const printableWidthDxa = payload.landscape ? 13680 : 9360;
+
   const buildTableXml = (tableMarkdown: string): string => {
     const lines = tableMarkdown
       .split(/\r?\n/)
@@ -3219,26 +3243,28 @@ export function exportDocxBuffer(payload: ExportDocxPayload): Buffer {
     );
     if (dataRows.length === 0) return '';
 
-    const rowsXml = dataRows
-      .map((rowLine, rowIdx) => {
-        const isHeaderRow = rowIdx === 0 && dataRows.length > 1;
-        const cells = rowLine
-          .slice(1, -1)
-          .split('|')
-          .map((c) => c.trim());
-        const cellsXml = cells
+    const parsedRows = dataRows.map(splitMarkdownTableRow);
+    const colCount = Math.max(1, ...parsedRows.map((r) => r.length));
+    const colWidthDxa = Math.max(1000, Math.floor(printableWidthDxa / colCount));
+
+    const rowsXml = parsedRows
+      .map((cells, rowIdx) => {
+        const isHeaderRow = rowIdx === 0 && parsedRows.length > 1;
+        const padded = [...cells];
+        while (padded.length < colCount) padded.push('');
+        const cellsXml = padded
           .map((cellText) => {
             const shd = isHeaderRow
               ? '<w:shd w:val="clear" w:color="auto" w:fill="F4F4F5"/>'
               : '';
-            return `<w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/>${shd}</w:tcPr><w:p>${buildRunXml(cellText, isHeaderRow)}</w:p></w:tc>`;
+            return `<w:tc><w:tcPr><w:tcW w:w="${colWidthDxa}" w:type="dxa"/>${shd}</w:tcPr><w:p>${buildRunXml(cellText, isHeaderRow)}</w:p></w:tc>`;
           })
           .join('');
         return `<w:tr>${cellsXml}</w:tr>`;
       })
       .join('');
 
-    return `<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:left w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:right w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/></w:tblBorders></w:tblPr>${rowsXml}</w:tbl>`;
+    return `<w:tbl><w:tblPr><w:tblW w:w="${printableWidthDxa}" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:left w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:right w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/></w:tblBorders></w:tblPr>${rowsXml}</w:tbl>`;
   };
 
   // Guard against empty payload.content when previousContent exists so we never export an all-deleted document
@@ -3378,8 +3404,11 @@ export function exportDocxBuffer(payload: ExportDocxPayload): Buffer {
   <w:body>
     ${bodyElementsXml.join('\n    ')}
     <w:sectPr>
-      <w:pgSz w:w="12240" w:h="15840"/>
-      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>
+      ${
+        payload.landscape
+          ? '<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>\n      <w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" w:header="540" w:footer="540" w:gutter="0"/>'
+          : '<w:pgSz w:w="12240" w:h="15840"/>\n      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>'
+      }
     </w:sectPr>
   </w:body>
 </w:document>`;
@@ -3481,4 +3510,475 @@ export function exportDocxBuffer(payload: ExportDocxPayload): Buffer {
   }
 
   return buildZipArchive(files);
+}
+
+// ============================================================================
+// TABULAR REVIEW MATRIX EXPORTERS (.CSV, .XLSX, .DOCX) — PURE TS (ISSUE #20)
+// ============================================================================
+
+function stripIllegalXmlChars(str: string): string {
+  // eslint-disable-next-line no-control-regex
+  return str.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+}
+
+/**
+ * Neutralizes spreadsheet formula injection (CSV / Excel DDE payloads) while
+ * leaving ordinary negative numbers and currency values untouched.
+ */
+export function sanitizeSpreadsheetFormula(value: string): string {
+  if (!value) return '';
+  const first = value[0];
+  if (first === '=' || first === '+' || first === '@' || first === '\t' || first === '\r') {
+    return `'${value}`;
+  }
+  if (first === '-' && !/^-\s*\$?\d[\d,.]*%?$/.test(value.trim())) {
+    return `'${value}`;
+  }
+  return value;
+}
+
+function escapeCsvCell(raw: string): string {
+  const safe = sanitizeSpreadsheetFormula(String(raw ?? ''));
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+function indexToExcelColRef(colIndex: number): string {
+  let n = colIndex + 1;
+  let ref = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    ref = String.fromCharCode(65 + rem) + ref;
+    n = Math.floor((n - 1) / 26);
+  }
+  return ref;
+}
+
+function sanitizeExcelSheetName(name: string): string {
+  const cleaned = name.replace(/[:\\/?*[\]]/g, ' ').replace(/\s+/g, ' ').trim();
+  return (cleaned || 'Sheet').slice(0, 31);
+}
+
+function tryParsePlainNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^-?\$?\s*\d{1,3}(?:,\d{3})*(?:\.\d+)?$|^-?\$?\s*\d+(?:\.\d+)?$/.test(trimmed)) {
+    return null;
+  }
+  const num = Number(trimmed.replace(/[$,\s]/g, ''));
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * Exports a Review Matrix as UTF-8 BOM CSV with RFC 4180 escaping and
+ * spreadsheet formula-injection neutralization.
+ */
+export function exportReviewMatrixCsv(
+  matrix: ReviewMatrix,
+  documents: MatterDocument[],
+  _matter?: Matter | null
+): Buffer {
+  const docsById = new Map(documents.map((d) => [d.id, d]));
+  const orderedCols = [...matrix.columns].sort((a, b) => a.orderIndex - b.orderIndex);
+  const cellMap = new Map(matrix.cells.map((c) => [`${c.documentId}::${c.columnId}`, c]));
+
+  const headers: string[] = ['Document', 'Bates Range', 'Category'];
+  for (const col of orderedCols) {
+    headers.push(col.label, `${col.label} (Pinpoint)`, `${col.label} (Verbatim Quote)`);
+  }
+
+  const lines: string[] = [headers.map(escapeCsvCell).join(',')];
+
+  for (const docId of matrix.documentIds) {
+    const doc = docsById.get(docId);
+    const row: string[] = [
+      doc?.title || doc?.fileName || docId,
+      doc?.batesRange || '',
+      doc?.category || '',
+    ];
+    for (const col of orderedCols) {
+      const cell = cellMap.get(`${docId}::${col.id}`);
+      row.push(
+        cell?.value || '',
+        cell?.pageOrBatesPinpoint || '',
+        cell?.verbatimQuote || ''
+      );
+    }
+    lines.push(row.map(escapeCsvCell).join(','));
+  }
+
+  return Buffer.from(`\uFEFF${lines.join('\r\n')}\r\n`, 'utf8');
+}
+
+/**
+ * Exports a Review Matrix as a valid pure-TS OOXML Excel workbook (.xlsx)
+ * with two sheets: "Review Matrix" (frozen header, auto-filter, risk fills,
+ * numeric currency cells) and "Source Evidence" (flat audit trail).
+ */
+export function exportReviewMatrixXlsxBuffer(
+  matrix: ReviewMatrix,
+  documents: MatterDocument[],
+  _matter?: Matter | null
+): Buffer {
+  const docsById = new Map(documents.map((d) => [d.id, d]));
+  const orderedCols = [...matrix.columns].sort((a, b) => a.orderIndex - b.orderIndex);
+  const cellMap = new Map(matrix.cells.map((c) => [`${c.documentId}::${c.columnId}`, c]));
+
+  const sharedStrings: string[] = [];
+  const sharedStringIndex = new Map<string, number>();
+
+  const internString = (raw: string): number => {
+    const sanitized = stripIllegalXmlChars(sanitizeSpreadsheetFormula(String(raw ?? '')));
+    const existing = sharedStringIndex.get(sanitized);
+    if (existing !== undefined) return existing;
+    const idx = sharedStrings.length;
+    sharedStrings.push(sanitized);
+    sharedStringIndex.set(sanitized, idx);
+    return idx;
+  };
+
+  // Style indices in xl/styles.xml cellXfs:
+  // 0: default wrapped body cell
+  // 1: header (bold white on #1E293B)
+  // 2: currency / number (#,##0.00)
+  // 3: High Risk fill (#FEE2E2, text #991B1B)
+  // 4: Medium Risk fill (#FEF3C7, text #92400E)
+  // 5: Low Risk fill (#DCFCE7, text #166534)
+  // 6: subtle muted pinpoint cell (#64748B)
+  const buildStringCell = (ref: string, value: string, styleIdx = 0): string => {
+    const idx = internString(value);
+    return `<c r="${ref}" t="s" s="${styleIdx}"><v>${idx}</v></c>`;
+  };
+  const buildNumberCell = (ref: string, value: number, styleIdx = 2): string =>
+    `<c r="${ref}" s="${styleIdx}"><v>${value}</v></c>`;
+
+  const riskStyleForValue = (val: string): number => {
+    const lower = val.toLowerCase();
+    if (/^high\b|\bhigh risk\b/.test(lower)) return 3;
+    if (/^medium\b|\bmedium risk\b/.test(lower)) return 4;
+    if (/^low\b|\blow risk\b/.test(lower)) return 5;
+    return 0;
+  };
+
+  // --- Sheet 1: Review Matrix ---
+  const sheet1Headers: string[] = ['Document', 'Bates Range'];
+  for (const col of orderedCols) {
+    sheet1Headers.push(col.label, `${col.label} — Source`);
+  }
+
+  const sheet1ColWidths = sheet1Headers.map((h, idx) => {
+    if (idx === 0) return 36;
+    if (idx === 1) return 22;
+    return h.endsWith('— Source') ? 22 : 30;
+  });
+
+  const sheet1RowsXml: string[] = [];
+  sheet1RowsXml.push(
+    `<row r="1" ht="26" customHeight="1">${sheet1Headers
+      .map((h, cIdx) => buildStringCell(`${indexToExcelColRef(cIdx)}1`, h, 1))
+      .join('')}</row>`
+  );
+
+  matrix.documentIds.forEach((docId, rIdx) => {
+    const rowNum = rIdx + 2;
+    const doc = docsById.get(docId);
+    const cellsXml: string[] = [
+      buildStringCell(`A${rowNum}`, doc?.title || doc?.fileName || docId, 0),
+      buildStringCell(`B${rowNum}`, doc?.batesRange || '', 6),
+    ];
+    let colCursor = 2;
+    for (const col of orderedCols) {
+      const cell = cellMap.get(`${docId}::${col.id}`);
+      const val = cell?.value || '';
+      const valRef = `${indexToExcelColRef(colCursor)}${rowNum}`;
+      if (col.outputType === 'currency_number') {
+        const parsedNum = tryParsePlainNumber(val);
+        if (parsedNum !== null) {
+          cellsXml.push(buildNumberCell(valRef, parsedNum, 2));
+        } else {
+          cellsXml.push(buildStringCell(valRef, val, 0));
+        }
+      } else if (col.outputType === 'risk_flag') {
+        cellsXml.push(buildStringCell(valRef, val, riskStyleForValue(val)));
+      } else {
+        cellsXml.push(buildStringCell(valRef, val, 0));
+      }
+      colCursor++;
+
+      const srcRef = `${indexToExcelColRef(colCursor)}${rowNum}`;
+      cellsXml.push(buildStringCell(srcRef, cell?.pageOrBatesPinpoint || '', 6));
+      colCursor++;
+    }
+    sheet1RowsXml.push(`<row r="${rowNum}">${cellsXml.join('')}</row>`);
+  });
+
+  const sheet1LastCol = indexToExcelColRef(Math.max(0, sheet1Headers.length - 1));
+  const sheet1LastRow = Math.max(1, matrix.documentIds.length + 1);
+  const sheet1ColsXml = sheet1ColWidths
+    .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
+    .join('');
+
+  const sheet1Xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView tabSelected="1" workbookViewId="0">
+      <pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>
+    </sheetView>
+  </sheetViews>
+  <cols>${sheet1ColsXml}</cols>
+  <sheetData>
+    ${sheet1RowsXml.join('\n    ')}
+  </sheetData>
+  <autoFilter ref="A1:${sheet1LastCol}${sheet1LastRow}"/>
+</worksheet>`;
+
+  // --- Sheet 2: Source Evidence ---
+  const sheet2Headers = [
+    'Document',
+    'Bates Range',
+    'Column',
+    'Extracted Value',
+    'Pinpoint',
+    'Confidence',
+    'Quote Match',
+    'Verbatim Quote',
+    'Model',
+  ];
+  const sheet2ColWidths = [34, 22, 24, 34, 22, 12, 14, 52, 22];
+  const sheet2RowsXml: string[] = [];
+  sheet2RowsXml.push(
+    `<row r="1" ht="24" customHeight="1">${sheet2Headers
+      .map((h, cIdx) => buildStringCell(`${indexToExcelColRef(cIdx)}1`, h, 1))
+      .join('')}</row>`
+  );
+
+  let evRowNum = 2;
+  for (const docId of matrix.documentIds) {
+    const doc = docsById.get(docId);
+    for (const col of orderedCols) {
+      const cell = cellMap.get(`${docId}::${col.id}`);
+      if (!cell || (cell.status === 'pending' && !cell.value && !cell.verbatimQuote)) {
+        continue;
+      }
+      const vals = [
+        doc?.title || doc?.fileName || docId,
+        doc?.batesRange || '',
+        col.label,
+        cell.value || '',
+        cell.pageOrBatesPinpoint || '',
+        cell.confidence || '',
+        cell.quoteMatchType || '',
+        cell.verbatimQuote || '',
+        cell.modelUsed || '',
+      ];
+      const cellsXml = vals.map((v, cIdx) =>
+        buildStringCell(`${indexToExcelColRef(cIdx)}${evRowNum}`, v, cIdx === 4 ? 6 : 0)
+      );
+      sheet2RowsXml.push(`<row r="${evRowNum}">${cellsXml.join('')}</row>`);
+      evRowNum++;
+    }
+  }
+
+  const sheet2ColsXml = sheet2ColWidths
+    .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
+    .join('');
+
+  const sheet2Xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView workbookViewId="0">
+      <pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>
+    </sheetView>
+  </sheetViews>
+  <cols>${sheet2ColsXml}</cols>
+  <sheetData>
+    ${sheet2RowsXml.join('\n    ')}
+  </sheetData>
+  <autoFilter ref="A1:I${Math.max(1, evRowNum - 1)}"/>
+</worksheet>`;
+
+  const sharedStringsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${sharedStrings.length}" uniqueCount="${sharedStrings.length}">
+  ${sharedStrings
+    .map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`)
+    .join('\n  ')}
+</sst>`;
+
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="5">
+    <font><sz val="10"/><name val="Calibri"/><color rgb="FF18181B"/></font>
+    <font><b/><sz val="10"/><name val="Calibri"/><color rgb="FFFFFFFF"/></font>
+    <font><b/><sz val="10"/><name val="Calibri"/><color rgb="FF991B1B"/></font>
+    <font><b/><sz val="10"/><name val="Calibri"/><color rgb="FF92400E"/></font>
+    <font><sz val="10"/><name val="Calibri"/><color rgb="FF166534"/></font>
+  </fonts>
+  <fills count="6">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1E293B"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFEF3C7"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDCFCE7"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FFE2E8F0"/></left>
+      <right style="thin"><color rgb="FFE2E8F0"/></right>
+      <top style="thin"><color rgb="FFE2E8F0"/></top>
+      <bottom style="thin"><color rgb="FFE2E8F0"/></bottom>
+      <diagonal/>
+    </border>
+  </borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="7">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyAlignment="1" applyBorder="1"><alignment vertical="top" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyAlignment="1" applyBorder="1"><alignment vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="4" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyAlignment="1" applyBorder="1"><alignment horizontal="right" vertical="top"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyAlignment="1" applyBorder="1"><alignment vertical="top" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyAlignment="1" applyBorder="1"><alignment vertical="top" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyAlignment="1" applyBorder="1"><alignment vertical="top" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyAlignment="1" applyBorder="1"><alignment vertical="top" wrapText="1"/></xf>
+  </cellXfs>
+</styleSheet>`;
+
+  const sheet1Name = sanitizeExcelSheetName('Review Matrix');
+  const sheet2Name = sanitizeExcelSheetName('Source Evidence');
+
+  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="${escapeXml(sheet1Name)}" sheetId="1" r:id="rId1"/>
+    <sheet name="${escapeXml(sheet2Name)}" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>`;
+
+  const workbookRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>`;
+
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+</Types>`;
+
+  const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`;
+
+  return buildZipArchive({
+    '[Content_Types].xml': contentTypesXml,
+    '_rels/.rels': rootRelsXml,
+    'xl/workbook.xml': workbookXml,
+    'xl/_rels/workbook.xml.rels': workbookRelsXml,
+    'xl/styles.xml': stylesXml,
+    'xl/sharedStrings.xml': sharedStringsXml,
+    'xl/worksheets/sheet1.xml': sheet1Xml,
+    'xl/worksheets/sheet2.xml': sheet2Xml,
+  });
+}
+
+/**
+ * Exports a Review Matrix as a landscape-oriented Word (.docx) summary table
+ * with Matter metadata header and a verbatim Source Evidence appendix.
+ */
+export function exportReviewMatrixDocxBuffer(
+  matrix: ReviewMatrix,
+  documents: MatterDocument[],
+  matter?: Matter | null
+): Buffer {
+  const docsById = new Map(documents.map((d) => [d.id, d]));
+  const orderedCols = [...matrix.columns].sort((a, b) => a.orderIndex - b.orderIndex);
+  const cellMap = new Map(matrix.cells.map((c) => [`${c.documentId}::${c.columnId}`, c]));
+
+  const escapeMdCell = (raw: string): string =>
+    String(raw ?? '')
+      .replace(/\r?\n+/g, ' ')
+      .replace(/\|/g, '\\|')
+      .trim();
+
+  const lines: string[] = [
+    `# ${matrix.name}`,
+    '',
+  ];
+
+  if (matter) {
+    lines.push(`- **Matter**: ${matter.name} (${matter.matterNumber})`);
+    lines.push(`- **Client**: ${matter.clientName}`);
+    lines.push(`- **Jurisdiction**: ${matter.jurisdiction}`);
+  }
+  if (matrix.description) {
+    lines.push(`- **Scope**: ${matrix.description}`);
+  }
+  lines.push(`- **Exhibits Reviewed**: ${matrix.documentIds.length}`);
+  lines.push(`- **Exported**: ${new Date().toISOString().slice(0, 10)}`);
+  lines.push('');
+
+  lines.push('## Summary Extraction Table');
+  lines.push('');
+  const headerCells = ['Exhibit', 'Bates Range', ...orderedCols.map((c) => escapeMdCell(c.label))];
+  lines.push(`| ${headerCells.join(' | ')} |`);
+  lines.push(`| ${headerCells.map(() => '---').join(' | ')} |`);
+
+  for (const docId of matrix.documentIds) {
+    const doc = docsById.get(docId);
+    const rowCells = [
+      escapeMdCell(doc?.title || doc?.fileName || docId),
+      escapeMdCell(doc?.batesRange || ''),
+      ...orderedCols.map((col) => {
+        const cell = cellMap.get(`${docId}::${col.id}`);
+        if (!cell?.value) return '—';
+        const pin = cell.pageOrBatesPinpoint ? ` [${cell.pageOrBatesPinpoint}]` : '';
+        return escapeMdCell(`${cell.value}${pin}`);
+      }),
+    ];
+    lines.push(`| ${rowCells.join(' | ')} |`);
+  }
+
+  lines.push('');
+  lines.push('## Source Pinpoints & Verbatim Quotes');
+  lines.push('');
+
+  for (const docId of matrix.documentIds) {
+    const doc = docsById.get(docId);
+    const docEntries = orderedCols
+      .map((col) => ({ col, cell: cellMap.get(`${docId}::${col.id}`) }))
+      .filter((e) => e.cell && (e.cell.value || e.cell.verbatimQuote));
+    if (docEntries.length === 0) continue;
+
+    lines.push(
+      `### ${doc?.title || doc?.fileName || docId}${doc?.batesRange ? ` (${doc.batesRange})` : ''}`
+    );
+    for (const { col, cell } of docEntries) {
+      if (!cell) continue;
+      const pin = cell.pageOrBatesPinpoint ? ` [${cell.pageOrBatesPinpoint}]` : '';
+      const fidelity = cell.quoteMatchType ? ` (${cell.quoteMatchType})` : '';
+      lines.push(`- **${col.label}**: ${cell.value || 'Not found'}${pin}`);
+      if (cell.verbatimQuote) {
+        lines.push(`  > "${cell.verbatimQuote}"${fidelity}`);
+      }
+    }
+    lines.push('');
+  }
+
+  return exportDocxBuffer({
+    title: matrix.name,
+    content: lines.join('\n'),
+    author: 'LexHarness Review Matrix',
+    landscape: true,
+  });
 }

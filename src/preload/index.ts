@@ -25,7 +25,17 @@ import {
   PractitionerProfileId,
   PreDispatchReviewPayload,
   PrivacyRoutingSettings,
+  PromoteReviewRowsResult,
   ResponseStylePreset,
+  ReviewCellConfidence,
+  ReviewMatrix,
+  ReviewMatrixColumn,
+  ReviewMatrixExportFormat,
+  ReviewMatrixProgressEvent,
+  ReviewMatrixRoutingPreference,
+  ReviewMatrixRunScope,
+  ReviewMatrixTemplate,
+  ReviewMatrixTemplateCategory,
   RoutingDecisionLog,
   ScannedPdfExtractionResult,
   SystemPromptSettings,
@@ -267,6 +277,67 @@ export interface LexHarnessBridge {
     sourceCitation: string;
     status: ChronologyFact['status'];
   }): Promise<AppBootstrapState>;
+  createReviewMatrix(payload: {
+    matterId: string;
+    name: string;
+    description?: string;
+    templateId?: string;
+    documentIds?: string[];
+    columns?: ReviewMatrixColumn[];
+    routingPreference?: ReviewMatrixRoutingPreference;
+    overrideProvider?: LLMProviderId;
+    overrideModel?: string;
+  }): Promise<{ matrix: ReviewMatrix; state: AppBootstrapState }>;
+  updateReviewMatrix(payload: {
+    matrixId: string;
+    name?: string;
+    description?: string;
+    documentIds?: string[];
+    columns?: ReviewMatrixColumn[];
+    routingPreference?: ReviewMatrixRoutingPreference;
+    overrideProvider?: LLMProviderId | null;
+    overrideModel?: string | null;
+  }): Promise<AppBootstrapState>;
+  deleteReviewMatrix(payload: { matrixId: string }): Promise<AppBootstrapState>;
+  saveReviewMatrixTemplate(payload: {
+    id?: string;
+    name: string;
+    category?: ReviewMatrixTemplateCategory;
+    description?: string;
+    columns: ReviewMatrixColumn[];
+  }): Promise<{ template: ReviewMatrixTemplate; state: AppBootstrapState }>;
+  deleteReviewMatrixTemplate(payload: {
+    templateId: string;
+  }): Promise<AppBootstrapState>;
+  runReviewMatrix(payload: {
+    matrixId: string;
+    scope?: ReviewMatrixRunScope;
+    documentId?: string;
+    columnId?: string;
+    concurrency?: number;
+    overrideProvider?: LLMProviderId;
+    overrideModel?: string;
+  }): Promise<{ matrix: ReviewMatrix; state: AppBootstrapState }>;
+  pauseReviewMatrix(payload: { matrixId: string }): Promise<{ paused: boolean }>;
+  cancelReviewMatrix(payload: { matrixId: string }): Promise<{ cancelled: boolean }>;
+  updateReviewMatrixCell(payload: {
+    matrixId: string;
+    documentId: string;
+    columnId: string;
+    value: string;
+    verbatimQuote?: string;
+    pageOrBatesPinpoint?: string;
+    confidence?: ReviewCellConfidence;
+  }): Promise<AppBootstrapState>;
+  promoteReviewRowsToTimeline(payload: {
+    matrixId: string;
+    documentIds?: string[];
+    fallbackDate?: string;
+  }): Promise<{ result: PromoteReviewRowsResult; state: AppBootstrapState }>;
+  exportReviewMatrix(payload: {
+    matrixId: string;
+    format: ReviewMatrixExportFormat;
+  }): Promise<{ saved: boolean; filePath?: string; byteLength?: number }>;
   getPrivacyRoutingSettings(): Promise<PrivacyRoutingSettings>;
   savePrivacyRoutingSettings(settings: Partial<PrivacyRoutingSettings>): Promise<AppBootstrapState>;
   getRoutingLogs(payload?: { matterId?: string; limit?: number }): Promise<RoutingDecisionLog[]>;
@@ -290,6 +361,9 @@ export interface LexHarnessBridge {
   onAgentSetupTerminal(callback: (event: AgentSetupTerminalEvent) => void): () => void;
   onMatterFolderSynced(
     callback: (event: { result: FolderSyncResult; state: AppBootstrapState }) => void
+  ): () => void;
+  onReviewMatrixProgress(
+    callback: (event: ReviewMatrixProgressEvent) => void
   ): () => void;
 }
 
@@ -372,6 +446,28 @@ const bridge: LexHarnessBridge = {
   updateMessage: (payload) => ipcRenderer.invoke('legal:update-message', payload),
   addChronologyFact: (payload) =>
     ipcRenderer.invoke('legal:add-chronology-fact', payload),
+  createReviewMatrix: (payload) =>
+    ipcRenderer.invoke('legal:create-review-matrix', payload),
+  updateReviewMatrix: (payload) =>
+    ipcRenderer.invoke('legal:update-review-matrix', payload),
+  deleteReviewMatrix: (payload) =>
+    ipcRenderer.invoke('legal:delete-review-matrix', payload),
+  saveReviewMatrixTemplate: (payload) =>
+    ipcRenderer.invoke('legal:save-review-matrix-template', payload),
+  deleteReviewMatrixTemplate: (payload) =>
+    ipcRenderer.invoke('legal:delete-review-matrix-template', payload),
+  runReviewMatrix: (payload) =>
+    ipcRenderer.invoke('legal:run-review-matrix', payload),
+  pauseReviewMatrix: (payload) =>
+    ipcRenderer.invoke('legal:pause-review-matrix', payload),
+  cancelReviewMatrix: (payload) =>
+    ipcRenderer.invoke('legal:cancel-review-matrix', payload),
+  updateReviewMatrixCell: (payload) =>
+    ipcRenderer.invoke('legal:update-review-matrix-cell', payload),
+  promoteReviewRowsToTimeline: (payload) =>
+    ipcRenderer.invoke('legal:promote-review-rows-to-timeline', payload),
+  exportReviewMatrix: (payload) =>
+    ipcRenderer.invoke('legal:export-review-matrix', payload),
   getPrivacyRoutingSettings: () =>
     ipcRenderer.invoke('legal:get-privacy-routing-settings'),
   savePrivacyRoutingSettings: (settings) =>
@@ -430,6 +526,14 @@ const bridge: LexHarnessBridge = {
     ipcRenderer.on('legal:matter-folder-synced', listener);
     return () => {
       ipcRenderer.removeListener('legal:matter-folder-synced', listener);
+    };
+  },
+  onReviewMatrixProgress: (callback) => {
+    const listener = (_event: unknown, data: ReviewMatrixProgressEvent) =>
+      callback(data);
+    ipcRenderer.on('legal:review-matrix-progress', listener);
+    return () => {
+      ipcRenderer.removeListener('legal:review-matrix-progress', listener);
     };
   },
 };

@@ -31,6 +31,7 @@ export interface TourUiSyncState {
   openDialog: TourDialogState;
   settingsTab?: StudioTab;
   preferredTab?: 'redline' | 'corpus' | 'chronology';
+  preferredCenterView?: 'chat' | 'review_matrix';
 }
 
 export interface TutorialOverlayProps {
@@ -48,6 +49,7 @@ export interface TourPoint {
   text: string;
   targetSelector: string;
   preferredTab?: 'redline' | 'corpus' | 'chronology';
+  preferredCenterView?: 'chat' | 'review_matrix';
   openDialog?: TourDialogState;
   settingsTab?: StudioTab;
   cardPlacement?: TourCardPlacement;
@@ -302,6 +304,13 @@ export const TOUR_STEPS: TourStep[] = [
         cardPlacement: 'bottom-left',
       },
       {
+        text: 'Review Matrix (Multi-Document Extraction Grid): Switch to Review Matrix to extract custom columns across multiple exhibits using starter or firm templates, click Bates/page badges to highlight verbatim quotes in the Exhibits viewer, promote dated rows to the Timeline, and export to .xlsx, .csv, or .docx.',
+        targetSelector: '#tour-review-matrix-tab',
+        openDialog: 'none',
+        preferredCenterView: 'chat',
+        cardPlacement: 'bottom-left',
+      },
+      {
         text: 'Export .docx with Tracked Changes: Export any response to Microsoft Word with native Tracked Changes and peer-review objections attached as margin comments.',
         targetSelector: '#tour-export-docx-msg-btn',
         openDialog: 'none',
@@ -395,6 +404,7 @@ export const TutorialOverlay: React.FC<TutorialOverlayProps> = ({
     activePoint?.targetSelector || currentStep?.targetSelector;
   const activePreferredTab =
     activePoint?.preferredTab || currentStep?.preferredTab;
+  const activePreferredCenterView = activePoint?.preferredCenterView;
   const activeOpenDialog: TourDialogState =
     activePoint?.openDialog ?? currentStep?.openDialog ?? 'none';
   const activeSettingsTab =
@@ -423,6 +433,7 @@ export const TutorialOverlay: React.FC<TutorialOverlayProps> = ({
         openDialog: activeOpenDialog,
         settingsTab: activeSettingsTab,
         preferredTab: activePreferredTab,
+        preferredCenterView: activePreferredCenterView,
       });
     } else if (activePreferredTab && onSelectTab) {
       onSelectTab(activePreferredTab);

@@ -15,6 +15,8 @@ import {
   ProviderConfig,
   QuoteFidelityResult,
   ResponseStylePreset,
+  ReviewMatrixCell,
+  ReviewMatrixProgressEvent,
   SourceVerificationTarget,
   ThreadMessage,
 } from '../shared/types';
@@ -37,6 +39,7 @@ import {
   RightWorkspacePane,
   inferCategoryFromFileName,
 } from './components/RightWorkspacePane';
+import { ReviewMatrixView } from './components/ReviewMatrixView';
 import { TutorialOverlay } from './components/TutorialOverlay';
 import {
   RoutingDebugDrawer,
@@ -83,6 +86,7 @@ import {
   ShieldCheck,
   Square,
   SquarePen,
+  Table2,
   Trash2,
   Wrench,
   X,
@@ -1111,6 +1115,9 @@ export const App: React.FC = () => {
   const [isStudioOpen, setIsStudioOpen] = useState(false);
   const [isTutorialOpen, setIsTutorialOpen] = useState(false);
   const [isRoutingDrawerOpen, setIsRoutingDrawerOpen] = useState(false);
+  const [centerViewMode, setCenterViewMode] = useState<'chat' | 'review_matrix'>('chat');
+  const [reviewMatrixProgress, setReviewMatrixProgress] =
+    useState<ReviewMatrixProgressEvent | null>(null);
   const [rightPaneTab, setRightPaneTab] = useState<'redline' | 'corpus' | 'chronology'>('redline');
   const [lastUserMatterId, setLastUserMatterId] = useState<string | null>(null);
   const [tutorialBannerDismissed, setTutorialBannerDismissed] = useState<boolean>(() => {
@@ -1177,6 +1184,40 @@ export const App: React.FC = () => {
       nonce: Date.now(),
     });
   }, []);
+
+  const handleOpenMatrixCellSource = useCallback(
+    (cell: ReviewMatrixCell) => {
+      const doc = state?.documents.find((d) => d.id === cell.sourceDocId);
+      if (!doc) return;
+      const quoteFidelity =
+        cell.verbatimQuote && cell.verbatimQuote.trim().length >= 6
+          ? evaluateQuoteFidelity(
+              cell.verbatimQuote,
+              [doc],
+              doc.id,
+              cell.pageNumber
+            )
+          : undefined;
+      setIsRightPaneVisible(true);
+      setRightPaneTab('corpus');
+      setSelectedDocId(doc.id);
+      setActiveSourceTarget({
+        documentId: doc.id,
+        documentTitle: doc.title,
+        pageNumber: quoteFidelity?.pageNumber ?? cell.pageNumber ?? 1,
+        batesLabel: quoteFidelity?.batesLabel || cell.batesLabel || doc.batesRange,
+        highlightText:
+          quoteFidelity?.matchedExcerpt || cell.verbatimQuote || undefined,
+        quoteFidelity,
+        rawPinpoint:
+          cell.pageOrBatesPinpoint ||
+          cell.batesLabel ||
+          `p. ${cell.pageNumber ?? 1}`,
+        nonce: Date.now(),
+      });
+    },
+    [state?.documents]
+  );
 
   // Tucked-away trace & peer review drawers — each section expands independently
   const [expandedReviewMsgIds, setExpandedReviewMsgIds] = useState<
@@ -1606,10 +1647,29 @@ export const App: React.FC = () => {
       }
     });
 
+    const unsubscribeMatrixProgress = ipcBridge.onReviewMatrixProgress((evt) => {
+      setReviewMatrixProgress(evt);
+      if (evt.updatedCells && evt.updatedCells.length > 0) {
+        setState((prev) => {
+          if (!prev || !prev.reviewMatrices) return prev;
+          const updatedMatrices = prev.reviewMatrices.map((mx) => {
+            if (mx.id !== evt.matrixId) return mx;
+            const byId = new Map(mx.cells.map((c) => [c.id, c]));
+            for (const c of evt.updatedCells!) {
+              byId.set(c.id, c);
+            }
+            return { ...mx, cells: Array.from(byId.values()) };
+          });
+          return { ...prev, reviewMatrices: updatedMatrices };
+        });
+      }
+    });
+
     return () => {
       unsubscribe();
       unsubscribeStream();
       unsubscribeFolderSync();
+      unsubscribeMatrixProgress();
     };
   }, []);
 
@@ -2774,6 +2834,43 @@ export const App: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1.5 app-no-drag">
+            {activeMatter && (
+              <div
+                id="tour-review-matrix-tab"
+                className="inline-flex items-center p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.08] mr-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => setCenterViewMode('chat')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                    centerViewMode === 'chat'
+                      ? 'bg-white/[0.12] text-zinc-100'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  Briefing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCenterViewMode('review_matrix')}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                    centerViewMode === 'review_matrix'
+                      ? 'bg-amber-500/20 text-amber-200 border border-amber-500/30'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                  }`}
+                  title="Open Multi-Document Review Matrix"
+                >
+                  <Table2 className="w-3 h-3" />
+                  <span>Review Matrix</span>
+                  {(state.reviewMatrices?.length ?? 0) > 0 && (
+                    <span className="px-1 rounded bg-white/[0.08] text-[9.5px] font-mono text-zinc-300">
+                      {state.reviewMatrices!.length}
+                    </span>
+                  )}
+                </button>
+              </div>
+            )}
+
             {activeIssue && activeIssue.status !== 'synthesized' && (
               <button
                 disabled={isRunningTurn}
@@ -2800,6 +2897,24 @@ export const App: React.FC = () => {
           </div>
         </header>
 
+        {centerViewMode === 'review_matrix' && activeMatter ? (
+          <ReviewMatrixView
+            matter={activeMatter}
+            documents={state.documents}
+            providers={state.providers}
+            matrices={state.reviewMatrices ?? []}
+            templates={state.reviewMatrixTemplates ?? []}
+            progressEvent={reviewMatrixProgress}
+            onStateChange={(nextState) => setState(nextState)}
+            onOpenCellSource={handleOpenMatrixCellSource}
+            onOpenTimelineTab={() => {
+              setIsRightPaneVisible(true);
+              setRightPaneTab('chronology');
+            }}
+            onExtractScannedPdf={handleExtractScannedPdf}
+          />
+        ) : (
+        <>
         {/* Scrollable Legal Conversation Stream */}
         <div
           ref={chatScrollRef}
@@ -4312,6 +4427,8 @@ export const App: React.FC = () => {
             </div>
           </div>
         </div>
+        </>
+        )}
       </main>
 
       {/* RIGHT PANE: T3-Style Floating Context & Lineage Card + Detail Inspector */}
@@ -5822,6 +5939,9 @@ export const App: React.FC = () => {
         onCloseSampleCase={handleCloseSampleCase}
         onSelectTab={setRightPaneTab}
         onSyncTourUiState={(uiState) => {
+          if (uiState.preferredCenterView) {
+            setCenterViewMode(uiState.preferredCenterView);
+          }
           if (uiState.preferredTab) {
             setIsRightPaneVisible(true);
             setRightPaneTab(uiState.preferredTab);

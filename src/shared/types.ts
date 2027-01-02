@@ -489,7 +489,8 @@ export type UsageCallRole =
   | 'citation_auditor'
   | 'opposing_counsel'
   | 'revision'
-  | 'post_revision_audit';
+  | 'post_revision_audit'
+  | 'tabular_review';
 
 export interface UsageCallBreakdown {
   role: UsageCallRole;
@@ -860,6 +861,121 @@ export interface AppBootstrapState {
   recentRoutingLogs: RoutingDecisionLog[];
   ancillaryModelRegistry: AncillaryModelRegistryState;
   usageSummary?: UsageSpendSummary;
+  reviewMatrices?: ReviewMatrix[];
+  reviewMatrixTemplates?: ReviewMatrixTemplate[];
+}
+
+export type ReviewColumnOutputType =
+  | 'text'
+  | 'yes_no'
+  | 'date'
+  | 'currency_number'
+  | 'risk_flag';
+
+export type ReviewCellConfidence = 'high' | 'medium' | 'low' | 'not_found';
+
+export type ReviewCellStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'paused'
+  | 'error'
+  | 'needs_ocr';
+
+export type ReviewMatrixTemplateCategory =
+  | 'contract_diligence'
+  | 'deposition_impeachment'
+  | 'medical_damages'
+  | 'privilege_log'
+  | 'custom';
+
+export type ReviewMatrixRoutingPreference = 'auto_economy' | 'frontier';
+
+export type ReviewMatrixRunScope =
+  | 'pending_only'
+  | 'all'
+  | 'row'
+  | 'column'
+  | 'cell';
+
+export type ReviewMatrixExportFormat = 'xlsx' | 'csv' | 'docx';
+
+export interface ReviewMatrixColumn {
+  id: string;
+  label: string;
+  prompt: string;
+  outputType: ReviewColumnOutputType;
+  orderIndex: number;
+}
+
+export interface ReviewMatrixCell {
+  id: string;
+  matrixId: string;
+  documentId: string;
+  sourceDocId: string;
+  columnId: string;
+  value: string;
+  verbatimQuote: string;
+  pageNumber?: number;
+  batesLabel?: string;
+  pageOrBatesPinpoint: string;
+  confidence: ReviewCellConfidence;
+  quoteMatchType?: QuoteMatchType;
+  status: ReviewCellStatus;
+  errorMessage?: string;
+  isManualOverride?: boolean;
+  promotedFactId?: string;
+  modelUsed?: string;
+  updatedAt: string;
+}
+
+export interface ReviewMatrix {
+  id: string;
+  matterId: string;
+  name: string;
+  description?: string;
+  templateId?: string;
+  documentIds: string[];
+  columns: ReviewMatrixColumn[];
+  cells: ReviewMatrixCell[];
+  routingPreference: ReviewMatrixRoutingPreference;
+  overrideProvider?: LLMProviderId;
+  overrideModel?: string;
+  lastRunAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReviewMatrixTemplate {
+  id: string;
+  name: string;
+  category: ReviewMatrixTemplateCategory;
+  description: string;
+  columns: ReviewMatrixColumn[];
+  isBuiltIn: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReviewMatrixProgressEvent {
+  matrixId: string;
+  matterId: string;
+  runId: string;
+  status: 'running' | 'paused' | 'cancelled' | 'completed' | 'error';
+  completedCells: number;
+  totalCells: number;
+  completedRows: number;
+  totalRows: number;
+  activeDocIds: string[];
+  updatedCells?: ReviewMatrixCell[];
+  errorMessage?: string;
+}
+
+export interface PromoteReviewRowsResult {
+  promotedCount: number;
+  skippedDuplicates: number;
+  skippedUndated: number;
+  createdFacts: ChronologyFact[];
 }
 
 export interface DocxTrackedChange {
@@ -910,6 +1026,7 @@ export interface ExportDocxPayload {
   author?: string;
   date?: string;
   rationaleSummary?: string;
+  landscape?: boolean;
   comments?: Array<{
     author: string;
     text: string;

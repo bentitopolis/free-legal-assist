@@ -602,9 +602,18 @@
                   <span class="text-zinc-600 hidden sm:inline">/</span>
                   <span class="font-medium text-zinc-100 truncate">John Doe v. State of Vermont (25-CR-00123)</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[10px] text-emerald-300 font-mono shrink-0">
-                  PII Shield Active
-                </span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <div
+                    id="tour-review-matrix-tab"
+                    class="inline-flex items-center p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.08]"
+                  >
+                    <span class="px-1.5 py-0.5 rounded-md bg-white/[0.12] text-[10px] font-medium text-zinc-100">Briefing</span>
+                    <span class="px-1.5 py-0.5 rounded-md text-[10px] text-zinc-400">⊞ Review Matrix</span>
+                  </div>
+                  <span class="px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[10px] text-emerald-300 font-mono shrink-0">
+                    PII Shield Active
+                  </span>
+                </div>
               </div>
 
               <!-- Conversation & Peer-Reviewed Work Product -->
@@ -1496,6 +1505,13 @@
             targetSelector: '#tour-case-issues-lineage',
             openDialog: 'none',
             preferredTab: 'redline',
+            cardPlacement: 'bottom-left',
+          },
+          {
+            text: 'Review Matrix (Multi-Document Extraction Grid): Switch to Review Matrix to extract custom columns across multiple exhibits using starter or firm templates, click Bates/page badges to highlight verbatim quotes in the Exhibits viewer, promote dated rows to the Timeline, and export to .xlsx, .csv, or .docx.',
+            targetSelector: '#tour-review-matrix-tab',
+            openDialog: 'none',
+            preferredCenterView: 'chat',
             cardPlacement: 'bottom-left',
           },
           {
