@@ -1210,6 +1210,21 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
       const out2 = rehydrator.push(`${clientToken.slice(splitAt)} exited.`);
       const out3 = rehydrator.flush();
       expect(`${out1}${out2}${out3}`).toBe('Defendant Marcus Thorne exited.');
+
+      // Unbracketed custom Bates aliases split across chunks must also buffer without leaking raw BATES_#
+      const batesRes = await router.evaluateAndScrub({
+        matter: sampleMatter,
+        userPrompt: 'Check [WIRE-0014] pinpoint.',
+        corpusExcerpts: 'Document header Bates Range: WIRE-0014 references Marcus Thorne.',
+        persistLog: false,
+      });
+      const batesRehydrator = batesRes.vault.createStreamingRehydrator();
+      const b1 = batesRehydrator.push('See BATES_1-00');
+      expect(b1).toBe('See ');
+      expect(b1).not.toContain('BATES_');
+      const b2 = batesRehydrator.push('14.');
+      const b3 = batesRehydrator.flush();
+      expect(`${b1}${b2}${b3}`).toBe('See WIRE-0014.');
     });
   });
 });
