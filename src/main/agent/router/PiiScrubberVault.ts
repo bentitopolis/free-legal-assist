@@ -789,6 +789,10 @@ export class PiiScrubberVault {
     return this.pseudonymToOriginal.get(pseudonym);
   }
 
+  public hasCustomBatesAliases(): boolean {
+    return this.aliasToBatesPrefix.size > 0;
+  }
+
   public exportVaultEncrypted(): string {
     const payload = {
       version: 2,
@@ -864,8 +868,8 @@ export class PiiScrubberVault {
 }
 
 /**
- * Buffers only a trailing incomplete placeholder token (e.g., `[CLIENT_DEFEND` or `[BATES_1-00`)
- * across streamed chunks so raw pseudonym tags never flicker in the UI.
+ * Buffers only a trailing incomplete placeholder token (e.g., `[CLIENT_DEFEND`, `[BATES_1-00`,
+ * or unbracketed `BATES_1-00`) across streamed chunks so raw pseudonym tags never flicker in the UI.
  */
 export class StreamingPiiRehydrator {
   private buffer = '';
@@ -875,10 +879,23 @@ export class StreamingPiiRehydrator {
   public push(rawChunk: string): string {
     if (!rawChunk) return '';
     this.buffer += rawChunk;
-    const match = /\[[A-Za-z0-9_-]{0,48}$/.exec(this.buffer);
-    if (match) {
-      const safePrefix = this.buffer.slice(0, match.index);
-      this.buffer = this.buffer.slice(match.index);
+    const bracketMatch = /\[[A-Za-z0-9_-]{0,48}$/.exec(this.buffer);
+    const batesMatch = this.vault.hasCustomBatesAliases()
+      ? /(?<![A-Za-z0-9_])(?:B|BA|BAT|BATE|BATES(?:_\d*(?:-\d{0,6})?)?)$/.exec(this.buffer)
+      : null;
+
+    let holdIndex = -1;
+    if (bracketMatch && batesMatch) {
+      holdIndex = Math.min(bracketMatch.index, batesMatch.index);
+    } else if (bracketMatch) {
+      holdIndex = bracketMatch.index;
+    } else if (batesMatch) {
+      holdIndex = batesMatch.index;
+    }
+
+    if (holdIndex >= 0) {
+      const safePrefix = this.buffer.slice(0, holdIndex);
+      this.buffer = this.buffer.slice(holdIndex);
       return safePrefix ? this.vault.rehydrate(safePrefix) : '';
     }
     const toEmit = this.buffer;

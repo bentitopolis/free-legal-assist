@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { StringDecoder } from 'node:string_decoder';
 import {
   AgentConnectionInstance,
   AgentMcpSyncStatus,
@@ -37,6 +38,9 @@ export interface ParsedCliStreamEvent {
   textDelta?: string;
   fullText?: string;
   usage?: TokenUsageMetrics;
+  isError?: boolean;
+  errorMessage?: string;
+  isResult?: boolean;
 }
 
 const execFileAsync = promisify(execFile);
@@ -896,6 +900,15 @@ export class CliAgentDriverManager {
     } catch {
       return { isJsonEvent: false };
     }
+    if (parsed.type === 'error') {
+      return {
+        isJsonEvent: true,
+        isError: true,
+        errorMessage: String(
+          parsed.error?.message || parsed.message || 'Claude CLI stream error'
+        ),
+      };
+    }
     if (
       parsed.type === 'stream_event' &&
       parsed.event?.type === 'content_block_delta' &&
@@ -911,6 +924,17 @@ export class CliAgentDriverManager {
       if (text) return { isJsonEvent: true, fullText: text };
     }
     if (parsed.type === 'result') {
+      if (parsed.is_error === true) {
+        return {
+          isJsonEvent: true,
+          isResult: true,
+          isError: true,
+          errorMessage:
+            typeof parsed.result === 'string' && parsed.result.trim()
+              ? parsed.result.trim()
+              : 'Claude CLI returned an error result.',
+        };
+      }
       const usageObj = parsed.usage;
       const usage = usageObj
         ? normalizeProviderUsage({
@@ -929,6 +953,7 @@ export class CliAgentDriverManager {
         : undefined;
       return {
         isJsonEvent: true,
+        isResult: true,
         ...(typeof parsed.result === 'string' ? { fullText: parsed.result } : {}),
         ...(usage ? { usage } : {}),
       };
@@ -945,11 +970,29 @@ export class CliAgentDriverManager {
     } catch {
       return { isJsonEvent: false };
     }
+    if (parsed.type === 'error' || parsed.type === 'turn.failed') {
+      return {
+        isJsonEvent: true,
+        isError: true,
+        errorMessage: String(
+          parsed.error?.message || parsed.message || 'Codex CLI turn failed.'
+        ),
+      };
+    }
     if (
       (parsed.type === 'item.delta' || parsed.type === 'item.updated') &&
       typeof parsed.delta?.text === 'string'
     ) {
       return { isJsonEvent: true, textDelta: parsed.delta.text };
+    }
+    if (
+      parsed.type === 'item.updated' &&
+      (parsed.item?.type === 'agent_message' ||
+        parsed.item?.item_type === 'agent_message' ||
+        parsed.item?.role === 'assistant') &&
+      typeof parsed.item?.text === 'string'
+    ) {
+      return { isJsonEvent: true, fullText: parsed.item.text };
     }
     if (
       parsed.type === 'item.completed' &&
@@ -988,15 +1031,41 @@ export class CliAgentDriverManager {
     } catch {
       return { isJsonEvent: false };
     }
+    if (parsed.type === 'error' || parsed.is_error === true) {
+      return {
+        isJsonEvent: true,
+        isError: true,
+        errorMessage: String(
+          parsed.error?.message ||
+            parsed.message ||
+            parsed.result ||
+            'Antigravity CLI stream error.'
+        ),
+      };
+    }
+    const candidateText = Array.isArray(parsed.candidates?.[0]?.content?.parts)
+      ? parsed.candidates[0].content.parts
+          .filter((p: any) => !p?.thought && typeof p?.text === 'string')
+          .map((p: any) => p.text)
+          .join('')
+      : '';
+    const messageContentText = Array.isArray(parsed.message?.content)
+      ? parsed.message.content
+          .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
+          .map((b: any) => b.text)
+          .join('')
+      : '';
     const textDelta =
       typeof parsed.delta?.text === 'string'
         ? parsed.delta.text
         : parsed.event?.type === 'content_block_delta' &&
             typeof parsed.event?.delta?.text === 'string'
           ? parsed.event.delta.text
-          : typeof parsed.text === 'string' && parsed.type !== 'error'
-            ? parsed.text
-            : undefined;
+          : candidateText
+            ? candidateText
+            : typeof parsed.text === 'string' && parsed.type !== 'error'
+              ? parsed.text
+              : undefined;
     const usageMeta = parsed.usageMetadata || parsed.usage;
     const usage = usageMeta
       ? normalizeProviderUsage({
@@ -1010,10 +1079,11 @@ export class CliAgentDriverManager {
               0
           ),
           rawOutputTokens: Number(
-            usageMeta.candidatesTokenCount ??
-              usageMeta.output_tokens ??
-              usageMeta.completion_tokens ??
-              0
+            usageMeta.candidatesTokenCount !== undefined ||
+              usageMeta.thoughtsTokenCount !== undefined
+              ? Number(usageMeta.candidatesTokenCount || 0) +
+                  Number(usageMeta.thoughtsTokenCount || 0)
+              : (usageMeta.output_tokens ?? usageMeta.completion_tokens ?? 0)
           ),
           cacheReadTokens: Number(
             usageMeta.cachedContentTokenCount ??
@@ -1028,7 +1098,9 @@ export class CliAgentDriverManager {
         ? parsed.result
         : typeof parsed.response === 'string'
           ? parsed.response
-          : undefined;
+          : messageContentText
+            ? messageContentText
+            : undefined;
     return {
       isJsonEvent: true,
       ...(textDelta !== undefined ? { textDelta } : {}),
@@ -1058,6 +1130,7 @@ export class CliAgentDriverManager {
     environmentVars?: { name: string; value: string }[];
     signal?: AbortSignal;
     onChunk?: (chunk: string) => void;
+    onStreamReset?: () => void;
     onUsage?: (usage: TokenUsageMetrics) => void;
     mcpInjection?: {
       claudeMcpConfigJson?: string;
@@ -1146,6 +1219,7 @@ export class CliAgentDriverManager {
         codexConfigFlags: params.mcpInjection?.codexConfigFlags,
         signal: params.signal,
         onChunk: params.onChunk,
+        onStreamReset: params.onStreamReset,
         onUsage: params.onUsage,
       });
     }
@@ -1160,6 +1234,7 @@ export class CliAgentDriverManager {
         cwd: params.cwd,
         signal: params.signal,
         onChunk: params.onChunk,
+        onStreamReset: params.onStreamReset,
         onUsage: params.onUsage,
       });
     }
@@ -1174,6 +1249,7 @@ export class CliAgentDriverManager {
       claudeMcpConfigJson: params.mcpInjection?.claudeMcpConfigJson,
       signal: params.signal,
       onChunk: params.onChunk,
+      onStreamReset: params.onStreamReset,
       onUsage: params.onUsage,
     });
   }
@@ -1188,6 +1264,7 @@ export class CliAgentDriverManager {
     codexConfigFlags?: string[];
     signal?: AbortSignal;
     onChunk?: (chunk: string) => void;
+    onStreamReset?: () => void;
     onUsage?: (usage: TokenUsageMetrics) => void;
   }): Promise<string> {
     const tmpDir = this.createSafeTempDir('lexharness-codex-');
@@ -1203,31 +1280,61 @@ export class CliAgentDriverManager {
     }
 
     let lastError: Error | null = null;
+    let emittedAnyChunk = false;
     try {
       for (const modelToUse of modelsToTry) {
         if (input.signal?.aborted) throw new TurnCancelledError();
+        if (emittedAnyChunk) {
+          input.onStreamReset?.();
+          emittedAnyChunk = false;
+        }
         let lineBuffer = '';
         let streamedText = '';
         let completedText = '';
+        let emittedForCurrentItem = '';
         let sawJson = false;
-        let lastUsage: TokenUsageMetrics | undefined;
+        let streamError: string | null = null;
 
         const handleJsonLine = (line: string) => {
           const evt = this.parseCodexJsonLine(line, modelToUse || input.model);
           if (!evt.isJsonEvent) return;
           sawJson = true;
+          if (evt.isError) {
+            streamError = evt.errorMessage || 'Codex CLI turn failed.';
+            return;
+          }
           if (evt.textDelta) {
             streamedText += evt.textDelta;
+            emittedForCurrentItem += evt.textDelta;
+            emittedAnyChunk = true;
             input.onChunk?.(evt.textDelta);
           }
-          if (evt.fullText) {
+          if (evt.fullText !== undefined) {
             if (!streamedText) {
-              input.onChunk?.(evt.fullText);
+              if (
+                completedText &&
+                evt.fullText !== completedText &&
+                !evt.fullText.startsWith(emittedForCurrentItem)
+              ) {
+                input.onStreamReset?.();
+                emittedForCurrentItem = '';
+              }
+              if (evt.fullText.startsWith(emittedForCurrentItem)) {
+                const suffix = evt.fullText.slice(emittedForCurrentItem.length);
+                if (suffix) {
+                  emittedForCurrentItem = evt.fullText;
+                  emittedAnyChunk = true;
+                  input.onChunk?.(suffix);
+                }
+              } else {
+                emittedForCurrentItem = evt.fullText;
+                emittedAnyChunk = true;
+                input.onChunk?.(evt.fullText);
+              }
             }
             completedText = evt.fullText;
           }
           if (evt.usage) {
-            lastUsage = evt.usage;
             input.onUsage?.(evt.usage);
           }
         };
@@ -1275,13 +1382,16 @@ export class CliAgentDriverManager {
           if (lineBuffer.trim()) {
             handleJsonLine(lineBuffer);
           }
-          if (lastUsage) {
-            input.onUsage?.(lastUsage);
+          if (streamError) {
+            throw new Error(streamError);
           }
           if (fs.existsSync(outputPath)) {
             const text = fs.readFileSync(outputPath, 'utf8').trim();
             if (text) {
-              if (!sawJson && text) input.onChunk?.(text);
+              if (!sawJson && text) {
+                emittedAnyChunk = true;
+                input.onChunk?.(text);
+              }
               return text;
             }
           }
@@ -1318,25 +1428,43 @@ export class CliAgentDriverManager {
     cwd?: string;
     signal?: AbortSignal;
     onChunk?: (chunk: string) => void;
+    onStreamReset?: () => void;
     onUsage?: (usage: TokenUsageMetrics) => void;
   }): Promise<string> {
+    let emittedAnyChunk = false;
+    const useStdinPrompt =
+      input.prompt.length > (process.platform === 'win32' ? 6000 : 100_000);
+
     const runWithFormat = async (format: 'stream-json' | 'text'): Promise<string> => {
+      if (emittedAnyChunk) {
+        input.onStreamReset?.();
+        emittedAnyChunk = false;
+      }
       let lineBuffer = '';
       let streamedText = '';
       let resultText = '';
       let sawJson = false;
+      let streamError: string | null = null;
 
       const handleLine = (line: string) => {
         if (format === 'text') return;
         const evt = this.parseAgyStreamJsonLine(line, input.model);
         if (!evt.isJsonEvent) return;
         sawJson = true;
+        if (evt.isError) {
+          streamError = evt.errorMessage || 'Antigravity CLI stream error.';
+          return;
+        }
         if (evt.textDelta) {
           streamedText += evt.textDelta;
+          emittedAnyChunk = true;
           input.onChunk?.(evt.textDelta);
         }
         if (evt.fullText) {
-          if (!streamedText) input.onChunk?.(evt.fullText);
+          if (!streamedText) {
+            emittedAnyChunk = true;
+            input.onChunk?.(evt.fullText);
+          }
           resultText = evt.fullText;
         }
         if (evt.usage) {
@@ -1353,13 +1481,13 @@ export class CliAgentDriverManager {
         '--output-format',
         format,
         '--print',
-        input.prompt,
+        ...(useStdinPrompt ? [] : [input.prompt]),
       ];
 
       const out = await this.spawnWithStdin(
         input.binary,
         args,
-        '',
+        useStdinPrompt ? input.prompt : '',
         {
           ...input.env,
           AGY_ACP_FORCE_FILE_STORAGE: '1',
@@ -1371,6 +1499,7 @@ export class CliAgentDriverManager {
           signal: input.signal,
           onStdoutChunk: (chunk) => {
             if (format === 'text') {
+              emittedAnyChunk = true;
               input.onChunk?.(chunk);
               return;
             }
@@ -1386,6 +1515,9 @@ export class CliAgentDriverManager {
       if (format === 'stream-json' && lineBuffer.trim()) {
         handleLine(lineBuffer);
       }
+      if (streamError) {
+        throw new Error(streamError);
+      }
       if (sawJson) {
         return (resultText || streamedText).trim();
       }
@@ -1393,7 +1525,12 @@ export class CliAgentDriverManager {
     };
 
     try {
-      return await runWithFormat('stream-json');
+      const streamedOut = await runWithFormat('stream-json');
+      if (streamedOut) {
+        return streamedOut;
+      }
+      // Fall back to plain text if stream-json returned unrecognized JSON with no extracted text
+      return await runWithFormat('text');
     } catch (err) {
       if (isTurnCancelledError(err) || input.signal?.aborted) {
         throw new TurnCancelledError();
@@ -1416,6 +1553,7 @@ export class CliAgentDriverManager {
     claudeMcpConfigJson?: string;
     signal?: AbortSignal;
     onChunk?: (chunk: string) => void;
+    onStreamReset?: () => void;
     onUsage?: (usage: TokenUsageMetrics) => void;
   }): Promise<string> {
     const modelsToTry: (string | undefined)[] = [input.model];
@@ -1459,27 +1597,38 @@ export class CliAgentDriverManager {
 
     let lastError: Error | null = null;
     let useStreamJson = true;
+    let emittedAnyChunk = false;
     try {
       for (const modelToUse of modelsToTry) {
         if (input.signal?.aborted) throw new TurnCancelledError();
-        const attempt = async (streamMode: boolean): Promise<string> => {
+        const attempt = async (streamMode: boolean): Promise<{ text: string; sawJson: boolean }> => {
+          if (emittedAnyChunk) {
+            input.onStreamReset?.();
+            emittedAnyChunk = false;
+          }
           let lineBuffer = '';
           let streamedText = '';
           let resultText = '';
           let assistantText = '';
           let sawJson = false;
+          let streamError: string | null = null;
 
           const handleLine = (line: string) => {
             if (!streamMode) return;
             const evt = this.parseClaudeStreamJsonLine(line, modelToUse || input.model);
             if (!evt.isJsonEvent) return;
             sawJson = true;
+            if (evt.isError) {
+              streamError = evt.errorMessage || 'Claude CLI stream error.';
+              return;
+            }
             if (evt.textDelta) {
               streamedText += evt.textDelta;
+              emittedAnyChunk = true;
               input.onChunk?.(evt.textDelta);
             }
             if (evt.fullText) {
-              if (evt.usage) {
+              if (evt.isResult) {
                 resultText = evt.fullText;
               } else {
                 assistantText = evt.fullText;
@@ -1503,13 +1652,12 @@ export class CliAgentDriverManager {
               : input.claudeMcpConfigJson
                 ? ['--mcp-config', input.claudeMcpConfigJson]
                 : []),
-            input.userPrompt,
           ];
 
           const out = await this.spawnWithStdin(
             input.binary,
             args,
-            '',
+            input.userPrompt,
             claudeEnv,
             input.cwd || this.getSafeFallbackCwd(),
             180_000,
@@ -1517,6 +1665,7 @@ export class CliAgentDriverManager {
               signal: input.signal,
               onStdoutChunk: (chunk) => {
                 if (!streamMode) {
+                  emittedAnyChunk = true;
                   input.onChunk?.(chunk);
                   return;
                 }
@@ -1532,18 +1681,26 @@ export class CliAgentDriverManager {
           if (streamMode && lineBuffer.trim()) {
             handleLine(lineBuffer);
           }
-          if (sawJson) {
-            return (resultText || streamedText || assistantText).trim();
+          if (streamError) {
+            throw new Error(streamError);
           }
-          return out.trim();
+          if (sawJson) {
+            const finalText = (resultText || streamedText || assistantText).trim();
+            if (!streamedText && finalText) {
+              emittedAnyChunk = true;
+              input.onChunk?.(finalText);
+            }
+            return { text: finalText, sawJson: true };
+          }
+          return { text: out.trim(), sawJson: false };
         };
 
         try {
-          let trimmed = await attempt(useStreamJson);
-          if (!trimmed && useStreamJson) {
-            // Do not loop unnecessarily unless empty; fall through to next model
+          let result = await attempt(useStreamJson);
+          if (!result.text && useStreamJson && result.sawJson) {
+            result = await attempt(false);
           }
-          if (trimmed) return trimmed;
+          if (result.text) return result.text;
         } catch (err) {
           if (isTurnCancelledError(err) || input.signal?.aborted) {
             throw new TurnCancelledError();
@@ -1556,7 +1713,7 @@ export class CliAgentDriverManager {
             useStreamJson = false;
             try {
               const fallbackOut = await attempt(false);
-              if (fallbackOut) return fallbackOut;
+              if (fallbackOut.text) return fallbackOut.text;
             } catch (fallbackErr) {
               if (isTurnCancelledError(fallbackErr) || input.signal?.aborted) {
                 throw new TurnCancelledError();
@@ -1617,13 +1774,27 @@ export class CliAgentDriverManager {
         env,
         cwd: cwd || this.getSafeFallbackCwd(),
         shell: useShell,
+        detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE when child exits or is aborted before stdin finishes writing
       });
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
+      const stdoutDecoder = new StringDecoder('utf8');
       let settled = false;
+      let exited = false;
       let killTimer: NodeJS.Timeout | null = null;
+
+      child.on('exit', () => {
+        exited = true;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+      });
 
       const terminateChild = () => {
         try {
@@ -1632,14 +1803,37 @@ export class CliAgentDriverManager {
               stdio: 'ignore',
               windowsHide: true,
             });
-          }
-          child.kill('SIGTERM');
-          if (process.platform !== 'win32') {
-            killTimer = setTimeout(() => {
+            child.kill('SIGTERM');
+          } else {
+            try {
+              if (child.pid) {
+                process.kill(-child.pid, 'SIGTERM');
+              } else {
+                child.kill('SIGTERM');
+              }
+            } catch {
               try {
-                if (!child.killed) child.kill('SIGKILL');
+                child.kill('SIGTERM');
               } catch {
                 // ignore
+              }
+            }
+            if (killTimer) clearTimeout(killTimer);
+            killTimer = setTimeout(() => {
+              if (!exited && child.exitCode === null && child.signalCode === null) {
+                try {
+                  if (child.pid) {
+                    process.kill(-child.pid, 'SIGKILL');
+                  } else {
+                    child.kill('SIGKILL');
+                  }
+                } catch {
+                  try {
+                    child.kill('SIGKILL');
+                  } catch {
+                    // ignore
+                  }
+                }
               }
             }, 1500);
             killTimer.unref?.();
@@ -1651,10 +1845,6 @@ export class CliAgentDriverManager {
 
       const cleanup = () => {
         clearTimeout(timer);
-        if (killTimer) {
-          clearTimeout(killTimer);
-          killTimer = null;
-        }
         options?.signal?.removeEventListener('abort', onAbort);
       };
 
@@ -1680,7 +1870,10 @@ export class CliAgentDriverManager {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         stdoutChunks.push(buf);
         if (options?.onStdoutChunk) {
-          options.onStdoutChunk(buf.toString('utf8'));
+          const decoded = stdoutDecoder.write(buf);
+          if (decoded) {
+            options.onStdoutChunk(decoded);
+          }
         }
       });
 
@@ -1692,6 +1885,10 @@ export class CliAgentDriverManager {
         if (settled) return;
         settled = true;
         cleanup();
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
         reject(err);
       });
 
@@ -1699,6 +1896,16 @@ export class CliAgentDriverManager {
         if (settled) return;
         settled = true;
         cleanup();
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        if (options?.onStdoutChunk) {
+          const tail = stdoutDecoder.end();
+          if (tail) {
+            options.onStdoutChunk(tail);
+          }
+        }
         const stdout = Buffer.concat(stdoutChunks).toString('utf8');
         const stderr = Buffer.concat(stderrChunks).toString('utf8');
         if (code === 0) {

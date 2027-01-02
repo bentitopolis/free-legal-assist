@@ -2245,6 +2245,9 @@ export class LegalDatabase {
       citationAudit?: CitationAuditEntry[];
       toolCalls?: ToolCallRecord[];
       tokenUsage?: TokenUsageMetrics;
+      content?: string;
+      initialDraftBeforeReview?: string;
+      revisionRoundsCompleted?: number;
     },
     flush = true
   ): LegalMessage | null {
@@ -2258,15 +2261,28 @@ export class LegalDatabase {
         : {}),
       ...(updates.toolCalls !== undefined ? { toolCalls: updates.toolCalls } : {}),
       ...(updates.tokenUsage !== undefined ? { tokenUsage: updates.tokenUsage } : {}),
+      ...(updates.content !== undefined ? { content: updates.content } : {}),
+      ...(updates.initialDraftBeforeReview !== undefined
+        ? { initialDraftBeforeReview: updates.initialDraftBeforeReview }
+        : {}),
+      ...(updates.revisionRoundsCompleted !== undefined
+        ? { revisionRoundsCompleted: updates.revisionRoundsCompleted }
+        : {}),
     };
     this.db.run(
       `UPDATE messages
-       SET adversarial_reviews_json = ?,
+       SET content = ?,
+           initial_draft_before_review = ?,
+           revision_rounds_completed = ?,
+           adversarial_reviews_json = ?,
            citation_audit_json = ?,
            tool_calls_json = ?,
            token_usage_json = ?
        WHERE id = ?`,
       [
+        next.content,
+        next.initialDraftBeforeReview ?? null,
+        next.revisionRoundsCompleted ?? 0,
         JSON.stringify(next.adversarialReviews ?? []),
         next.citationAudit ? JSON.stringify(next.citationAudit) : null,
         JSON.stringify(next.toolCalls ?? []),
@@ -3434,7 +3450,7 @@ export class LegalDatabase {
     const normalizedBudget =
       typeof rawStored.monthlyBudgetUSD === 'number' &&
       Number.isFinite(rawStored.monthlyBudgetUSD) &&
-      rawStored.monthlyBudgetUSD >= 0
+      rawStored.monthlyBudgetUSD > 0
         ? rawStored.monthlyBudgetUSD
         : null;
     const normalizedStyle: ResponseStylePreset =
@@ -3479,7 +3495,7 @@ export class LegalDatabase {
       updated.monthlyBudgetUSD !== undefined
         ? typeof updated.monthlyBudgetUSD === 'number' &&
           Number.isFinite(updated.monthlyBudgetUSD) &&
-          updated.monthlyBudgetUSD >= 0
+          updated.monthlyBudgetUSD > 0
           ? Number(updated.monthlyBudgetUSD.toFixed(2))
           : null
         : current.monthlyBudgetUSD ?? null;
@@ -3576,6 +3592,27 @@ export class LegalDatabase {
     this.insertRoutingDebugLog(log, flush);
   }
 
+  getRoutingDebugLog(id: string): RoutingDecisionLog | null {
+    const stmt = this.db.prepare('SELECT log_json FROM routing_debug_logs WHERE id = ?');
+    stmt.bind([id]);
+    let result: RoutingDecisionLog | null = null;
+    if (stmt.step()) {
+      const row = stmt.getAsObject() as { log_json: string };
+      try {
+        result = JSON.parse(row.log_json) as RoutingDecisionLog;
+      } catch {
+        result = null;
+      }
+    }
+    stmt.free();
+    return result;
+  }
+
+  deleteRoutingDebugLog(id: string, flush = true): void {
+    this.db.run('DELETE FROM routing_debug_logs WHERE id = ?', [id]);
+    if (flush) this.persist();
+  }
+
   // --- Turn Usage & Cumulative Monthly/Matter Spend Ledger ---
   private mapTurnUsageRow(r: Record<string, unknown>): TurnUsageRecord {
     let calls: UsageCallBreakdown[] | undefined;
@@ -3636,6 +3673,20 @@ export class LegalDatabase {
     );
     if (flush) this.persist();
     return record;
+  }
+
+  getTurnUsageByMessageId(messageId: string): TurnUsageRecord | null {
+    if (!messageId) return null;
+    const stmt = this.db.prepare(
+      'SELECT * FROM turn_usage_ledger WHERE message_id = ? ORDER BY created_at DESC LIMIT 1'
+    );
+    stmt.bind([messageId]);
+    let result: TurnUsageRecord | null = null;
+    if (stmt.step()) {
+      result = this.mapTurnUsageRow(stmt.getAsObject() as Record<string, unknown>);
+    }
+    stmt.free();
+    return result;
   }
 
   listTurnUsage(options?: { matterId?: string; limit?: number }): TurnUsageRecord[] {

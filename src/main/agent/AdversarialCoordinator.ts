@@ -5,12 +5,14 @@ import {
   AssembledPromptPreview,
   CitationAuditEntry,
   CitationHoldingMatch,
+  LLMConversationMessage,
   LLMProviderId,
   Matter,
   OpinionSegmentRole,
   ToolCallRecord,
   UsageCallBreakdown,
 } from '../../shared/types';
+import { formatConversationHistoryForCli } from './ConversationHistoryBuilder';
 import {
   isTurnCancelledError,
   MultiLLMClient,
@@ -104,8 +106,10 @@ export class AdversarialCoordinator {
     config: AdversarialConfig;
     citationDossier?: string;
     citationAudit?: CitationAuditEntry[];
+    conversationHistory?: LLMConversationMessage[];
     enforceCredentialSkip?: boolean;
     signal?: AbortSignal;
+    onUsageCall?: (call: UsageCallBreakdown) => void;
   }): Promise<{
     reviews: AdversarialReviewRecord[];
     requiresRevision: boolean;
@@ -125,8 +129,10 @@ export class AdversarialCoordinator {
       config,
       citationDossier,
       citationAudit = [],
+      conversationHistory,
       enforceCredentialSkip = false,
       signal,
+      onUsageCall,
     } = params;
 
     if (signal?.aborted) {
@@ -178,8 +184,10 @@ export class AdversarialCoordinator {
         isVermontCriminal,
         citationDossier,
         citationAudit,
+        conversationHistory,
         enforceCredentialSkip,
         signal,
+        onUsageCall,
       }),
     ];
 
@@ -200,13 +208,37 @@ export class AdversarialCoordinator {
           toolContext,
           matter,
           isVermontCriminal,
+          conversationHistory,
           enforceCredentialSkip,
           signal,
+          onUsageCall,
         })
       );
     }
 
-    const results = await Promise.all(criticTasks);
+    const settled = await Promise.allSettled(criticTasks);
+    const results: Array<{
+      review: AdversarialReviewRecord;
+      assessments: CriticCitationAssessment[];
+      usageCall?: UsageCallBreakdown;
+    }> = [];
+    let firstError: unknown = null;
+    let sawCancel = Boolean(signal?.aborted);
+    for (const outcome of settled) {
+      if (outcome.status === 'fulfilled') {
+        results.push(outcome.value);
+      } else if (isTurnCancelledError(outcome.reason)) {
+        sawCancel = true;
+      } else if (!firstError) {
+        firstError = outcome.reason;
+      }
+    }
+    if (sawCancel) {
+      throw new TurnCancelledError();
+    }
+    if (firstError) {
+      throw firstError;
+    }
     const reviews = results.map((r) => r.review);
     const usageCalls: UsageCallBreakdown[] = results
       .map((r) => r.usageCall)
@@ -445,8 +477,10 @@ export class AdversarialCoordinator {
     isVermontCriminal: boolean;
     citationDossier?: string;
     citationAudit?: CitationAuditEntry[];
+    conversationHistory?: LLMConversationMessage[];
     enforceCredentialSkip?: boolean;
     signal?: AbortSignal;
+    onUsageCall?: (call: UsageCallBreakdown) => void;
   }): Promise<{
     review: AdversarialReviewRecord;
     assessments: CriticCitationAssessment[];
@@ -467,8 +501,10 @@ export class AdversarialCoordinator {
       isVermontCriminal,
       citationDossier,
       citationAudit = [],
+      conversationHistory,
       enforceCredentialSkip = false,
       signal,
+      onUsageCall,
     } = params;
 
     if (signal?.aborted) {
@@ -482,7 +518,19 @@ export class AdversarialCoordinator {
       ? `{ "verdict": "APPROVE" | "REVISE", "severity": "NONE" | "LOW" | "MEDIUM" | "CRITICAL", "objections": [{ "category": "UNVERIFIED_CITATION" | "HOLDING_MISMATCH" | "RECORD_MISMATCH" | "LOGICAL_GAP" | "DRAFTING_RISK" | "PROMPT_NONCOMPLIANCE", "location": "...", "critique": "...", "requiredFix": "..." }], "dissentingConsiderations": "...", "citationAssessments": [{ "citationId": "cit-1", "holdingMatch": "SUPPORTS_HOLDING" | "DISSENT_OR_CONCURRENCE_ONLY" | "OVERSTATED_OR_DISTINGUISHABLE" | "MISQUOTED" | "UNVERIFIED", "matchedOpinionRole": "MAJORITY_OR_LEAD" | "PLURALITY" | "CONCURRENCE" | "CONCURRENCE_IN_PART" | "DISSENT" | "LOCAL_CORPUS" | "UNKNOWN", "rationale": "...", "supportingExcerpt": "..." }] }`
       : `{ "verdict": "APPROVE" | "REVISE", "severity": "NONE" | "LOW" | "MEDIUM" | "CRITICAL", "objections": [{ "category": "UNVERIFIED_CITATION" | "HOLDING_MISMATCH" | "RECORD_MISMATCH" | "LOGICAL_GAP" | "DRAFTING_RISK" | "PROMPT_NONCOMPLIANCE", "location": "...", "critique": "...", "requiredFix": "..." }], "dissentingConsiderations": "..." }`;
 
+    const historyBlock =
+      conversationHistory && conversationHistory.length > 0
+        ? formatConversationHistoryForCli(conversationHistory).slice(0, 6000)
+        : '';
+
     const criticInput = [
+      ...(historyBlock
+        ? [
+            `### PRIOR WORKSTREAM CONVERSATION CONTEXT`,
+            historyBlock,
+            '',
+          ]
+        : []),
       `### SUPERVISING ATTORNEY PROMPT`,
       userPrompt,
       '',
@@ -540,6 +588,7 @@ export class AdversarialCoordinator {
           costUSD: callMetrics.estimatedCostUSD,
           isEstimated: callMetrics.isEstimated,
         };
+        onUsageCall?.(usageCall);
 
         if (!res.text || !res.text.trim()) {
           const emptyErr = 'Reviewer returned an empty response.';

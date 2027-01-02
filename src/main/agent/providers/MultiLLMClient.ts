@@ -34,6 +34,7 @@ export interface LLMCompletionRequest {
   temperature?: number;
   signal?: AbortSignal;
   onChunk?: (chunk: string) => void;
+  onStreamReset?: () => void;
 }
 
 export interface CriticStructuredVerdict {
@@ -257,6 +258,7 @@ export class MultiLLMClient {
             environmentVars: overrides?.environmentVars,
             signal: req.signal,
             onChunk: req.onChunk,
+            onStreamReset: req.onStreamReset,
             onUsage: (u) => {
               cliUsage = u;
             },
@@ -356,7 +358,13 @@ export class MultiLLMClient {
       usage: buildEstimatedUsage({
         provider: 'legal-simulator',
         model: req.model,
-        inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+        inputText: [
+          req.systemPrompt,
+          ...normalizedHistory.map((m) => m.content),
+          req.userPrompt,
+        ]
+          .filter(Boolean)
+          .join('\n'),
         outputText: '',
       }),
     };
@@ -440,24 +448,32 @@ export class MultiLLMClient {
         const events = buffer.split(/\r?\n\r?\n/);
         buffer = events.pop() ?? '';
         for (const evt of events) {
+          const dataLines: string[] = [];
           for (const line of evt.split(/\r?\n/)) {
             if (line.startsWith('data:')) {
-              const payload = line.slice(5).trim();
-              if (payload && payload !== '[DONE]') {
-                onData(payload);
-              }
+              dataLines.push(line.slice(5).replace(/^ /, ''));
+            }
+          }
+          if (dataLines.length > 0) {
+            const payload = dataLines.join('\n').trim();
+            if (payload && payload !== '[DONE]') {
+              onData(payload);
             }
           }
         }
       }
       buffer += decoder.decode();
       if (buffer.trim()) {
+        const trailingDataLines: string[] = [];
         for (const line of buffer.split(/\r?\n/)) {
           if (line.startsWith('data:')) {
-            const payload = line.slice(5).trim();
-            if (payload && payload !== '[DONE]') {
-              onData(payload);
-            }
+            trailingDataLines.push(line.slice(5).replace(/^ /, ''));
+          }
+        }
+        if (trailingDataLines.length > 0) {
+          const payload = trailingDataLines.join('\n').trim();
+          if (payload && payload !== '[DONE]') {
+            onData(payload);
           }
         }
       }
@@ -481,6 +497,13 @@ export class MultiLLMClient {
   ): Promise<{ text: string; usage: TokenUsageMetrics }> {
     const history = req.conversationHistory || [];
     const wantStream = Boolean(req.onChunk);
+    const fullInputText = [
+      req.systemPrompt,
+      ...history.map((m) => m.content),
+      req.userPrompt,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const addUsage = (a: TokenUsageMetrics | null, b: TokenUsageMetrics): TokenUsageMetrics => {
       if (!a) return b;
@@ -557,29 +580,35 @@ export class MultiLLMClient {
             await this.readSseStream(
               response,
               (dataStr) => {
+                let evt: any;
                 try {
-                  const evt = JSON.parse(dataStr) as any;
-                  if (evt.type === 'message_start' && evt.message?.usage) {
-                    sawUsage = true;
-                    rawIn += Number(evt.message.usage.input_tokens || 0);
-                    cacheRead += Number(evt.message.usage.cache_read_input_tokens || 0);
-                    cacheCreate += Number(evt.message.usage.cache_creation_input_tokens || 0);
-                    rawOut += Number(evt.message.usage.output_tokens || 0);
-                  } else if (
-                    evt.type === 'content_block_delta' &&
-                    typeof evt.delta?.text === 'string'
-                  ) {
-                    accumulatedText += evt.delta.text;
-                    req.onChunk?.(evt.delta.text);
-                  } else if (evt.type === 'message_delta') {
-                    if (evt.delta?.stop_reason) currentStopReason = evt.delta.stop_reason;
-                    if (evt.usage) {
-                      sawUsage = true;
-                      rawOut = Math.max(rawOut, Number(evt.usage.output_tokens || 0));
-                    }
-                  }
+                  evt = JSON.parse(dataStr);
                 } catch {
-                  // ignore malformed SSE chunk
+                  return;
+                }
+                if (evt.type === 'error') {
+                  throw new Error(
+                    evt.error?.message || evt.message || 'Anthropic stream error'
+                  );
+                }
+                if (evt.type === 'message_start' && evt.message?.usage) {
+                  sawUsage = true;
+                  rawIn += Number(evt.message.usage.input_tokens || 0);
+                  cacheRead += Number(evt.message.usage.cache_read_input_tokens || 0);
+                  cacheCreate += Number(evt.message.usage.cache_creation_input_tokens || 0);
+                  rawOut += Number(evt.message.usage.output_tokens || 0);
+                } else if (
+                  evt.type === 'content_block_delta' &&
+                  typeof evt.delta?.text === 'string'
+                ) {
+                  accumulatedText += evt.delta.text;
+                  req.onChunk?.(evt.delta.text);
+                } else if (evt.type === 'message_delta') {
+                  if (evt.delta?.stop_reason) currentStopReason = evt.delta.stop_reason;
+                  if (evt.usage) {
+                    sawUsage = true;
+                    rawOut = Math.max(rawOut, Number(evt.usage.output_tokens || 0));
+                  }
                 }
               },
               req.signal
@@ -597,7 +626,7 @@ export class MultiLLMClient {
               : buildEstimatedUsage({
                   provider: 'anthropic',
                   model: candidateModel,
-                  inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+                  inputText: fullInputText,
                   outputText: accumulatedText,
                 });
           } else {
@@ -631,7 +660,7 @@ export class MultiLLMClient {
               : buildEstimatedUsage({
                   provider: 'anthropic',
                   model: candidateModel,
-                  inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+                  inputText: fullInputText,
                   outputText: accumulatedText,
                 });
           }
@@ -676,28 +705,35 @@ export class MultiLLMClient {
                 await this.readSseStream(
                   contRes,
                   (dataStr) => {
+                    let evt: any;
                     try {
-                      const evt = JSON.parse(dataStr) as any;
-                      if (evt.type === 'message_start' && evt.message?.usage) {
-                        cSaw = true;
-                        cIn += Number(evt.message.usage.input_tokens || 0);
-                        cRead += Number(evt.message.usage.cache_read_input_tokens || 0);
-                        cCreate += Number(evt.message.usage.cache_creation_input_tokens || 0);
-                      } else if (
-                        evt.type === 'content_block_delta' &&
-                        typeof evt.delta?.text === 'string'
-                      ) {
-                        nextChunk += evt.delta.text;
-                        req.onChunk?.(evt.delta.text);
-                      } else if (evt.type === 'message_delta') {
-                        if (evt.delta?.stop_reason) currentStopReason = evt.delta.stop_reason;
-                        if (evt.usage) {
-                          cSaw = true;
-                          cOut = Math.max(cOut, Number(evt.usage.output_tokens || 0));
-                        }
-                      }
+                      evt = JSON.parse(dataStr);
                     } catch {
-                      // ignore
+                      return;
+                    }
+                    if (evt.type === 'error') {
+                      throw new Error(
+                        evt.error?.message || evt.message || 'Anthropic stream error'
+                      );
+                    }
+                    if (evt.type === 'message_start' && evt.message?.usage) {
+                      cSaw = true;
+                      cIn += Number(evt.message.usage.input_tokens || 0);
+                      cRead += Number(evt.message.usage.cache_read_input_tokens || 0);
+                      cCreate += Number(evt.message.usage.cache_creation_input_tokens || 0);
+                      cOut += Number(evt.message.usage.output_tokens || 0);
+                    } else if (
+                      evt.type === 'content_block_delta' &&
+                      typeof evt.delta?.text === 'string'
+                    ) {
+                      nextChunk += evt.delta.text;
+                      req.onChunk?.(evt.delta.text);
+                    } else if (evt.type === 'message_delta') {
+                      if (evt.delta?.stop_reason) currentStopReason = evt.delta.stop_reason;
+                      if (evt.usage) {
+                        cSaw = true;
+                        cOut = Math.max(cOut, Number(evt.usage.output_tokens || 0));
+                      }
                     }
                   },
                   req.signal
@@ -766,7 +802,7 @@ export class MultiLLMClient {
               buildEstimatedUsage({
                 provider: 'anthropic',
                 model: candidateModel,
-                inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+                inputText: fullInputText,
                 outputText: accumulatedText,
               }),
           };
@@ -851,6 +887,8 @@ export class MultiLLMClient {
                   rawInputTokens: evt.usage.prompt_tokens,
                   rawOutputTokens: evt.usage.completion_tokens,
                   cacheReadTokens: evt.usage.prompt_tokens_details?.cached_tokens,
+                  reportedCostUSD:
+                    typeof evt.usage.cost === 'number' ? evt.usage.cost : undefined,
                 });
               }
             } catch {
@@ -868,6 +906,7 @@ export class MultiLLMClient {
           usage?: {
             prompt_tokens?: number;
             completion_tokens?: number;
+            cost?: number;
             prompt_tokens_details?: { cached_tokens?: number };
           };
         };
@@ -882,6 +921,8 @@ export class MultiLLMClient {
             rawInputTokens: data.usage.prompt_tokens,
             rawOutputTokens: data.usage.completion_tokens,
             cacheReadTokens: data.usage.prompt_tokens_details?.cached_tokens,
+            reportedCostUSD:
+              typeof data.usage.cost === 'number' ? data.usage.cost : undefined,
           });
         }
       }
@@ -889,52 +930,125 @@ export class MultiLLMClient {
       if (finishReason === 'length' && accumulatedText.trim().length > 0) {
         if (req.signal?.aborted) throw new TurnCancelledError();
         try {
-          const contRes = await fetch(`${baseUrl}/chat/completions`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${apiKey}`,
+          const contMessages = [
+            ...openaiMessages,
+            { role: 'assistant' as const, content: accumulatedText },
+            {
+              role: 'user' as const,
+              content:
+                'Continue the legal pleading from the exact point where it was cut off without repeating earlier sections.',
             },
-            body: JSON.stringify({
-              model: req.model,
-              messages: [
-                ...openaiMessages,
-                { role: 'assistant', content: accumulatedText },
-                {
-                  role: 'user',
-                  content:
-                    'Continue the legal pleading from the exact point where it was cut off without repeating earlier sections.',
-                },
-              ],
-            }),
-            signal: req.signal,
-          });
-          if (contRes.ok) {
-            const contData = (await contRes.json()) as {
-              choices?: Array<{ message?: { content?: string } }>;
-              usage?: {
-                prompt_tokens?: number;
-                completion_tokens?: number;
-                prompt_tokens_details?: { cached_tokens?: number };
-              };
-            };
-            const contChunk = contData.choices?.[0]?.message?.content || '';
-            if (contChunk.trim()) {
-              accumulatedText = `${accumulatedText}\n${contChunk}`;
-              req.onChunk?.(`\n${contChunk}`);
+          ];
+          const doContFetch = (includeStreamOptions: boolean) =>
+            fetch(`${baseUrl}/chat/completions`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify({
+                model: req.model,
+                messages: contMessages,
+                ...(wantStream
+                  ? {
+                      stream: true,
+                      ...(includeStreamOptions
+                        ? { stream_options: { include_usage: true } }
+                        : {}),
+                    }
+                  : {}),
+              }),
+              signal: req.signal,
+            });
+
+          let contRes = await doContFetch(true);
+          if (!contRes.ok && wantStream && contRes.status === 400) {
+            const errBody = await contRes.text();
+            if (/stream_options/i.test(errBody)) {
+              contRes = await doContFetch(false);
             }
-            if (contData.usage) {
-              totalUsage = addUsage(
-                totalUsage,
-                normalizeProviderUsage({
-                  provider: req.provider,
-                  model: req.model,
-                  convention: 'openai',
-                  rawInputTokens: contData.usage.prompt_tokens,
-                  rawOutputTokens: contData.usage.completion_tokens,
-                  cacheReadTokens: contData.usage.prompt_tokens_details?.cached_tokens,
-                })
+          }
+          if (contRes.ok) {
+            const contType = contRes.headers?.get('content-type') || '';
+            if (wantStream && contType.includes('text/event-stream')) {
+              let contChunk = '';
+              let emittedPrefix = false;
+              let contUsage: TokenUsageMetrics | null = null;
+              await this.readSseStream(
+                contRes,
+                (dataStr) => {
+                  try {
+                    const evt = JSON.parse(dataStr) as any;
+                    const delta = evt.choices?.[0]?.delta?.content;
+                    if (typeof delta === 'string' && delta.length > 0) {
+                      if (!emittedPrefix) {
+                        emittedPrefix = true;
+                        req.onChunk?.(`\n${delta}`);
+                      } else {
+                        req.onChunk?.(delta);
+                      }
+                      contChunk += delta;
+                    }
+                    if (evt.usage) {
+                      contUsage = normalizeProviderUsage({
+                        provider: req.provider,
+                        model: req.model,
+                        convention: 'openai',
+                        rawInputTokens: evt.usage.prompt_tokens,
+                        rawOutputTokens: evt.usage.completion_tokens,
+                        cacheReadTokens:
+                          evt.usage.prompt_tokens_details?.cached_tokens,
+                        reportedCostUSD:
+                          typeof evt.usage.cost === 'number'
+                            ? evt.usage.cost
+                            : undefined,
+                      });
+                    }
+                  } catch {
+                    // ignore
+                  }
+                },
+                req.signal
               );
+              if (contChunk.trim()) {
+                accumulatedText = `${accumulatedText}\n${contChunk}`;
+              }
+              if (contUsage) {
+                totalUsage = addUsage(totalUsage, contUsage);
+              }
+            } else {
+              const contData = (await contRes.json()) as {
+                choices?: Array<{ message?: { content?: string } }>;
+                usage?: {
+                  prompt_tokens?: number;
+                  completion_tokens?: number;
+                  cost?: number;
+                  prompt_tokens_details?: { cached_tokens?: number };
+                };
+              };
+              const contChunk = contData.choices?.[0]?.message?.content || '';
+              if (contChunk.trim()) {
+                accumulatedText = `${accumulatedText}\n${contChunk}`;
+                req.onChunk?.(`\n${contChunk}`);
+              }
+              if (contData.usage) {
+                totalUsage = addUsage(
+                  totalUsage,
+                  normalizeProviderUsage({
+                    provider: req.provider,
+                    model: req.model,
+                    convention: 'openai',
+                    rawInputTokens: contData.usage.prompt_tokens,
+                    rawOutputTokens: contData.usage.completion_tokens,
+                    cacheReadTokens:
+                      contData.usage.prompt_tokens_details?.cached_tokens,
+                    reportedCostUSD:
+                      typeof contData.usage.cost === 'number'
+                        ? contData.usage.cost
+                        : undefined,
+                  })
+                );
+              }
             }
           }
         } catch (contErr) {
@@ -951,7 +1065,7 @@ export class MultiLLMClient {
           buildEstimatedUsage({
             provider: req.provider,
             model: req.model,
-            inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+            inputText: fullInputText,
             outputText: accumulatedText,
           }),
       };
@@ -999,7 +1113,8 @@ export class MultiLLMClient {
               const evt = JSON.parse(dataStr) as any;
               const chunkText =
                 evt.candidates?.[0]?.content?.parts
-                  ?.map((p: any) => p.text || '')
+                  ?.filter((p: any) => !p?.thought && typeof p?.text === 'string')
+                  .map((p: any) => p.text)
                   .join('') || '';
               if (chunkText) {
                 accumulatedText += chunkText;
@@ -1011,7 +1126,9 @@ export class MultiLLMClient {
                   model: req.model,
                   convention: 'gemini',
                   rawInputTokens: evt.usageMetadata.promptTokenCount,
-                  rawOutputTokens: evt.usageMetadata.candidatesTokenCount,
+                  rawOutputTokens:
+                    Number(evt.usageMetadata.candidatesTokenCount || 0) +
+                    Number(evt.usageMetadata.thoughtsTokenCount || 0),
                   cacheReadTokens: evt.usageMetadata.cachedContentTokenCount,
                 });
               }
@@ -1023,15 +1140,21 @@ export class MultiLLMClient {
         );
       } else {
         const data = (await response.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+          }>;
           usageMetadata?: {
             promptTokenCount?: number;
             candidatesTokenCount?: number;
+            thoughtsTokenCount?: number;
             cachedContentTokenCount?: number;
           };
         };
         accumulatedText =
-          data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('\n') || '';
+          data.candidates?.[0]?.content?.parts
+            ?.filter((p) => !p?.thought && typeof p?.text === 'string')
+            .map((p) => p.text || '')
+            .join('\n') || '';
         if (accumulatedText) req.onChunk?.(accumulatedText);
         if (data.usageMetadata) {
           latestUsage = normalizeProviderUsage({
@@ -1039,7 +1162,9 @@ export class MultiLLMClient {
             model: req.model,
             convention: 'gemini',
             rawInputTokens: data.usageMetadata.promptTokenCount,
-            rawOutputTokens: data.usageMetadata.candidatesTokenCount,
+            rawOutputTokens:
+              Number(data.usageMetadata.candidatesTokenCount || 0) +
+              Number(data.usageMetadata.thoughtsTokenCount || 0),
             cacheReadTokens: data.usageMetadata.cachedContentTokenCount,
           });
         }
@@ -1052,7 +1177,7 @@ export class MultiLLMClient {
           buildEstimatedUsage({
             provider: 'gemini',
             model: req.model,
-            inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+            inputText: fullInputText,
             outputText: accumulatedText,
           }),
       };
@@ -1073,16 +1198,37 @@ export class MultiLLMClient {
     const p = raw.toLowerCase();
     if (!p) return 'formal_draft';
 
-    // 1. Explicit formal drafting / adversarial review / pleading-revision directives always stay formal_draft
+    // 1. Explicit formal drafting / adversarial review / pleading-revision imperatives
+    // (Require imperative or verb+object phrasing so incidental nouns like "the draft agreement"
+    // or "the redline changes" do not misclassify read-only lookups/summaries as formal_draft.)
     const explicitDraftOrReview =
-      /\b(draft|write|prepare|compose|redline|revise|rewrite|file a|argue|challenge|cross[- ]?examine|impeach|build an? impeachment|synthesize|finalize|run a? (?:comprehensive )?peer review|stress[- ]?test|audit citations)\b/i.test(
+      /^(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:now\s+)?(?:draft|write|prepare|compose|redline|revise|rewrite|file\s+a|argue|challenge|cross[- ]?examine|impeach|build\s+an?\s+impeachment|synthesize|finalize|run\s+a?\s*(?:comprehensive\s+)?peer\s+review|stress[- ]?test|audit\s+citations)\b/i.test(
+        p
+      ) ||
+      /\b(?:draft\s+(?:a|an|the|our|my)\s+\w+|write\s+(?:a|an|the|our|my)\s+\w+|prepare\s+(?:a|an|the|our|my)\s+\w+|compose\s+(?:a|an|the|our|my)\s+\w+|redline\s+(?:the|this|our|my|section|clause|contract|agreement|msa)\b|revise\s+(?:the|this|our|my|section|count|paragraph|draft)\b|rewrite\s+(?:the|this|our|my|section|count|paragraph|draft)\b|build\s+an?\s+impeachment|run\s+a?\s*(?:comprehensive\s+)?peer\s+review|stress[- ]?test|audit\s+citations)\b/i.test(
         p
       );
     if (explicitDraftOrReview) {
       return 'formal_draft';
     }
 
-    // 2. Follow-up drafting edits targeting sections, counts, paragraphs, or prior work product
+    // 2. Targeted read-only lookup / extraction imperatives
+    const isLookupExtract =
+      /^(?:please\s+)?(?:(?:can|could)\s+you\s+)?(?:find|list|extract|locate|pull|identify|enumerate|quote|pinpoint|search\s+for|look\s+up|show\s+(?:me\s+)?all|give\s+(?:me\s+)?all|count\s+all|what\s+dates|which\s+exhibits|where\s+does|where\s+in)\b/i.test(
+        p
+      ) ||
+      /\b(?:list all references|find all dates|find all mentions|find every occurrence|extract all|pull all quotes|list every)\b/i.test(
+        p
+      );
+    if (isLookupExtract) {
+      return 'lookup_extract';
+    }
+
+    // 3. Follow-up drafting edits targeting sections/counts/paragraphs or leading imperative edits on prior work product
+    const hasLeadingEditImperative =
+      /^(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:now\s+)?(?:tighten|shorten|expand|condense|trim|reword|strengthen|polish|incorporate|remove|delete|replace|fix|update|edit|cut|add|make\s+it)\b/i.test(
+        p
+      );
     const hasEditVerb =
       /\b(tighten|shorten|expand|condense|trim|reword|strengthen|polish|incorporate|remove|delete|replace|fix|update|edit|cut|add)\b/i.test(
         p
@@ -1091,20 +1237,11 @@ export class MultiLLMClient {
       /\b(section\s+[ivx0-9]+|count\s+[ivx0-9]+|paragraph\s+\d+|¶\s*\d+|caption|prayer for relief|the\s+(?:first|second|third|last)\s+(?:count|section|paragraph|claim|argument)|that\s+(?:draft|section|count|paragraph))\b/i.test(
         p
       );
-    if (hasEditVerb && (targetsDraftStructure || options?.hasPriorWorkProduct)) {
+    if (
+      (hasEditVerb && targetsDraftStructure) ||
+      (hasLeadingEditImperative && options?.hasPriorWorkProduct)
+    ) {
       return 'formal_draft';
-    }
-
-    // 3. Targeted lookup / extraction imperatives
-    const isLookupExtract =
-      /^(?:please\s+)?(?:find|list|extract|locate|pull|identify|enumerate|quote|pinpoint|search\s+for|look\s+up|show\s+(?:me\s+)?all|give\s+(?:me\s+)?all|count\s+all|what\s+dates|which\s+exhibits|where\s+does|where\s+in)\b/i.test(
-        p
-      ) ||
-      /\b(?:list all references|find all dates|find all mentions|find every occurrence|extract all|pull all quotes|list every)\b/i.test(
-        p
-      );
-    if (isLookupExtract) {
-      return 'lookup_extract';
     }
 
     // 4. Summary / informational / Q&A inquiries
@@ -1120,7 +1257,10 @@ export class MultiLLMClient {
       /\b(motion to suppress|motion to dismiss|complaint|petition|memorandum|demand letter|brief|impeachment matrix|counterclaim|answer)\b/i.test(
         p
       );
-    if ((p.endsWith('?') || isReadOnlyPrefix || isSummaryRequest) && (isReadOnlyPrefix || isSummaryRequest || !namesFormalPleading)) {
+    if (
+      (p.endsWith('?') || isReadOnlyPrefix || isSummaryRequest) &&
+      (isReadOnlyPrefix || isSummaryRequest || !namesFormalPleading)
+    ) {
       return 'summarize_advisory';
     }
 
@@ -1436,7 +1576,18 @@ export class MultiLLMClient {
       objectionsToCure,
       responseStyle = 'standard',
       taskIntent,
+      conversationHistory = [],
     } = params;
+    const lastPriorTurn =
+      conversationHistory.length > 0
+        ? conversationHistory[conversationHistory.length - 1]
+        : undefined;
+    const priorContextLine = lastPriorTurn
+      ? `\n\n- **Continuing Prior Workstream Context**: ${lastPriorTurn.content
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 140)}`
+      : '';
     const isVermontSampleCase =
       matter.id === 'matter-vt-state-v-thorne' ||
       matter.id === 'matter-1794160132556' ||
@@ -1475,7 +1626,7 @@ export class MultiLLMClient {
             bullets.length > 0
               ? bullets.join('\n')
               : `- No direct matches located in the ${docs.length} indexed document(s) for *"${userPrompt}"*.`,
-          ].join('\n\n'),
+          ].join('\n\n') + (priorContextLine && !isVermontSampleCase && !isApexSampleCase ? priorContextLine : ''),
         };
       }
       if (responseStyle === 'concise') {
@@ -1488,7 +1639,7 @@ export class MultiLLMClient {
             ...sourceDocs
               .slice(0, 4)
               .map((d) => `- **${d.title}** \`[${d.batesRange}]\`: ${d.summary}`),
-          ].join('\n'),
+          ].join('\n') + (priorContextLine && !isVermontSampleCase && !isApexSampleCase ? priorContextLine : ''),
         };
       }
       if (isVermontSampleCase) {
@@ -1700,7 +1851,7 @@ ${curedSummary}`;
 - **Client / Party**: ${matter.clientName}
 - **Docket / Matter No.**: ${matter.matterNumber}
 - **Governing Forum & Jurisdiction**: ${matter.jurisdiction}
-- **Attorney Instruction**: *"${userPrompt}"*
+- **Attorney Instruction**: *"${userPrompt}"*${priorContextLine}
 
 ## II. GROUNDED RECORD & UPLOADED EXHIBITS
 ${exhibitsSummaryMd}

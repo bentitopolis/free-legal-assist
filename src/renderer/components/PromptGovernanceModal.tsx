@@ -4373,13 +4373,14 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                         }}
                         onBlur={(e) => {
                           const raw = e.target.value.trim();
-                          const parsed = raw === '' ? null : Number(raw);
-                          if (
-                            parsed === null ||
-                            (Number.isFinite(parsed) && parsed >= 0)
-                          ) {
+                          const num = Number(raw);
+                          if (raw === '' || (Number.isFinite(num) && num <= 0)) {
                             onSavePrivacyRoutingSettings?.({
-                              monthlyBudgetUSD: parsed,
+                              monthlyBudgetUSD: null,
+                            });
+                          } else if (Number.isFinite(num) && num > 0) {
+                            onSavePrivacyRoutingSettings?.({
+                              monthlyBudgetUSD: num,
                             });
                           }
                         }}

@@ -42,6 +42,7 @@ import {
 import {
   aggregateUsageCalls,
   buildEstimatedUsage,
+  getModelPricing,
 } from './providers/ModelPricing';
 
 export class LegalAgentLoop {
@@ -716,6 +717,46 @@ export class LegalAgentLoop {
     let selectedTier: LegalMessage['routeTier'] = 'FRONTIER_REASONING';
     let decisionLogRef: Awaited<ReturnType<LocalPrivacyModelRouter['evaluateAndScrub']>>['decisionLog'] | null = null;
     let toolCallsRef: ToolCallRecord[] = [];
+    let vaultRef: Awaited<ReturnType<LocalPrivacyModelRouter['evaluateAndScrub']>>['vault'] | null = null;
+    let allReviewsRef: AdversarialReviewRecord[] = [];
+    let finalCitationAuditRef: CitationAuditEntry[] = [];
+    let inRevisionPass = false;
+    let primaryInputTextRef = '';
+
+    const reconcileDecisionLog = (
+      log: NonNullable<typeof decisionLogRef>,
+      metrics: ReturnType<typeof aggregateUsageCalls>,
+      calls: UsageCallBreakdown[]
+    ) => {
+      let frontierBaselineCostUSD = metrics.estimatedCostUSD;
+      let estimatedSavingsUSD = 0;
+      if (log.selectedTier === 'FAST_ECONOMY' && metrics.totalTokens > 0) {
+        const frontierRates = getModelPricing(
+          advConfig.primaryModel,
+          advConfig.primaryProvider
+        );
+        const uncachedIn = Math.max(0, metrics.inputTokens - metrics.cachedTokens);
+        frontierBaselineCostUSD = Number(
+          (
+            (uncachedIn / 1_000_000) * frontierRates.inputPerMillionUSD +
+            (metrics.cachedTokens / 1_000_000) *
+              frontierRates.cachedInputPerMillionUSD +
+            (metrics.outputTokens / 1_000_000) * frontierRates.outputPerMillionUSD
+          ).toFixed(6)
+        );
+        estimatedSavingsUSD = Number(
+          Math.max(0, frontierBaselineCostUSD - metrics.estimatedCostUSD).toFixed(6)
+        );
+      }
+      log.actualUsage = metrics;
+      log.usageCalls = calls;
+      log.costEstimate = {
+        selectedModelCostUSD: metrics.estimatedCostUSD,
+        frontierBaselineCostUSD,
+        estimatedSavingsUSD,
+      };
+      this.privacyRouter.getDebugLogger().updateDecision(log);
+    };
 
     const recordUsageCall = (
       role: UsageCallBreakdown['role'],
@@ -863,6 +904,8 @@ export class LegalAgentLoop {
         vault,
         decisionLog,
       } = routingResult;
+      let activeScrubbedHistory = scrubbedHistory;
+      vaultRef = vault;
       selectedTier = routingResult.selectedTier;
       decisionLogRef = decisionLog;
       const scrubbedAssembled = routingResult.scrubbedSystemPrompts
@@ -877,6 +920,14 @@ export class LegalAgentLoop {
         : assembled;
       effectivePrimaryModel = routingResult.selectedModel;
       effectivePrimaryProvider = routingResult.selectedProvider || advConfig.primaryProvider;
+      primaryInputTextRef = [
+        scrubbedAssembled.primarySystemPrompt,
+        ...activeScrubbedHistory.map((m) => m.content),
+        scrubbedCorpus,
+        scrubbedPrompt,
+      ]
+        .filter(Boolean)
+        .join('\n');
 
       emit({
         phase: 'assembling_prompt',
@@ -930,20 +981,24 @@ export class LegalAgentLoop {
               vault.assertNoLeaks([
                 scrubbedAssembled.primarySystemPrompt,
                 singlePayload,
-                ...scrubbedHistory.map((m) => m.content),
+                ...activeScrubbedHistory.map((m) => m.content),
               ]);
-              const rehydrator = vault.createStreamingRehydrator();
-              startStreamPass(rehydrator, 'drafting_primary', true);
+              let singleRehydrator = vault.createStreamingRehydrator();
+              startStreamPass(singleRehydrator, 'drafting_primary', true);
               const liveRes = await this.llmClient.generateText({
                 provider: effectivePrimaryProvider,
                 model: effectivePrimaryModel,
                 systemPrompt: scrubbedAssembled.primarySystemPrompt,
                 userPrompt: singlePayload,
-                conversationHistory: scrubbedHistory,
+                conversationHistory: activeScrubbedHistory,
                 signal,
-                onChunk: makeChunkHandler(rehydrator),
+                onChunk: (c) => makeChunkHandler(singleRehydrator)(c),
+                onStreamReset: () => {
+                  singleRehydrator = vault.createStreamingRehydrator();
+                  startStreamPass(singleRehydrator, 'drafting_primary', true);
+                },
               });
-              flushStreamPass(rehydrator);
+              flushStreamPass(singleRehydrator);
               recordUsageCall(
                 'primary',
                 liveRes.providerUsed || effectivePrimaryProvider,
@@ -984,6 +1039,10 @@ export class LegalAgentLoop {
                   .extractContextualEntities(rawBatch, { allowlist });
                 if (batchEntities.length > 0) {
                   vault.registerMatterRoster(matter, batchEntities);
+                  activeScrubbedHistory = activeScrubbedHistory.map((m) => ({
+                    role: m.role,
+                    content: vault.scrub(m.content).scrubbedText,
+                  }));
                 }
                 const scrubbedBatch = vault.scrub(rawBatch).scrubbedText;
                 scrubbedBatchesForAudit.push(scrubbedBatch);
@@ -993,13 +1052,18 @@ export class LegalAgentLoop {
                   `ATTORNEY QUERY:\n${scrubbedPrompt}`,
                   `List EVERY matching fact, document title, Bates stamp, page number, and key quote from this batch. Do not omit any hit.`,
                 ].join('\n\n');
-                vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, mapPayload]);
+                vault.assertNoLeaks([
+                  scrubbedAssembled.primarySystemPrompt,
+                  mapPayload,
+                  ...activeScrubbedHistory.map((m) => m.content),
+                ]);
 
                 const mapRes = await this.llmClient.generateText({
                   provider: effectivePrimaryProvider,
                   model: effectivePrimaryModel,
                   systemPrompt: scrubbedAssembled.primarySystemPrompt,
                   userPrompt: mapPayload,
+                  conversationHistory: activeScrubbedHistory,
                   signal,
                 });
                 recordUsageCall(
@@ -1023,7 +1087,7 @@ export class LegalAgentLoop {
                 scrubbedPrompt,
                 scrubbedBatchesForAudit.join('\n\n'),
                 scrubbedAssembled.primarySystemPrompt,
-                scrubbedHistory.map((m) => m.content).join('\n\n')
+                activeScrubbedHistory.map((m) => m.content).join('\n\n')
               );
 
               if (batchSummaries.length > 0) {
@@ -1049,16 +1113,22 @@ export class LegalAgentLoop {
                     vault.assertNoLeaks([
                       scrubbedAssembled.primarySystemPrompt,
                       reducePayload,
+                      ...activeScrubbedHistory.map((m) => m.content),
                     ]);
-                    const reduceRehydrator = vault.createStreamingRehydrator();
+                    let reduceRehydrator = vault.createStreamingRehydrator();
                     startStreamPass(reduceRehydrator, 'drafting_primary', true);
                     const reduceRes = await this.llmClient.generateText({
                       provider: effectivePrimaryProvider,
                       model: effectivePrimaryModel,
                       systemPrompt: scrubbedAssembled.primarySystemPrompt,
                       userPrompt: reducePayload,
+                      conversationHistory: activeScrubbedHistory,
                       signal,
-                      onChunk: makeChunkHandler(reduceRehydrator),
+                      onChunk: (c) => makeChunkHandler(reduceRehydrator)(c),
+                      onStreamReset: () => {
+                        reduceRehydrator = vault.createStreamingRehydrator();
+                        startStreamPass(reduceRehydrator, 'drafting_primary', true);
+                      },
                     });
                     flushStreamPass(reduceRehydrator);
                     recordUsageCall(
@@ -1120,12 +1190,14 @@ export class LegalAgentLoop {
                     vault.assertNoLeaks([
                       scrubbedAssembled.primarySystemPrompt,
                       groupPayload,
+                      ...activeScrubbedHistory.map((m) => m.content),
                     ]);
                     const groupRes = await this.llmClient.generateText({
                       provider: effectivePrimaryProvider,
                       model: effectivePrimaryModel,
                       systemPrompt: scrubbedAssembled.primarySystemPrompt,
                       userPrompt: groupPayload,
+                      conversationHistory: activeScrubbedHistory,
                       signal,
                     });
                     recordUsageCall(
@@ -1168,18 +1240,22 @@ export class LegalAgentLoop {
             vault.assertNoLeaks([
               scrubbedAssembled.primarySystemPrompt,
               primaryUserPayload,
-              ...scrubbedHistory.map((m) => m.content),
+              ...activeScrubbedHistory.map((m) => m.content),
             ]);
-            const primaryRehydrator = vault.createStreamingRehydrator();
+            let primaryRehydrator = vault.createStreamingRehydrator();
             startStreamPass(primaryRehydrator, 'drafting_primary', true);
             const liveRes = await this.llmClient.generateText({
               provider: effectivePrimaryProvider,
               model: effectivePrimaryModel,
               systemPrompt: scrubbedAssembled.primarySystemPrompt,
               userPrompt: primaryUserPayload,
-              conversationHistory: scrubbedHistory,
+              conversationHistory: activeScrubbedHistory,
               signal,
-              onChunk: makeChunkHandler(primaryRehydrator),
+              onChunk: (c) => makeChunkHandler(primaryRehydrator)(c),
+              onStreamReset: () => {
+                primaryRehydrator = vault.createStreamingRehydrator();
+                startStreamPass(primaryRehydrator, 'drafting_primary', true);
+              },
             });
             flushStreamPass(primaryRehydrator);
             recordUsageCall(
@@ -1187,7 +1263,7 @@ export class LegalAgentLoop {
               liveRes.providerUsed || effectivePrimaryProvider,
               liveRes.modelUsed || effectivePrimaryModel,
               liveRes.usage,
-              `${scrubbedAssembled.primarySystemPrompt}\n${primaryUserPayload}`,
+              primaryInputTextRef,
               liveRes.text || ''
             );
             if (liveRes.text && liveRes.text.trim().length > 0) {
@@ -1205,17 +1281,25 @@ export class LegalAgentLoop {
                     `PARTIAL DRAFT ALREADY GENERATED (CUT OFF MID-DOCUMENT):\n${safePartial}`,
                     `Continue and complete the remainder of the legal work product in full (including all factual allegations with Bates pinpoints, all counts/causes of action, and the prayer for relief) without repeating the text already generated above.`,
                   ].join('\n\n');
-                  vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, contPayload]);
-                  const contRehydrator = vault.createStreamingRehydrator();
+                  vault.assertNoLeaks([
+                    scrubbedAssembled.primarySystemPrompt,
+                    contPayload,
+                    ...activeScrubbedHistory.map((m) => m.content),
+                  ]);
+                  let contRehydrator = vault.createStreamingRehydrator();
                   startStreamPass(contRehydrator, 'drafting_primary', false);
                   const contRes = await this.llmClient.generateText({
                     provider: effectivePrimaryProvider,
                     model: effectivePrimaryModel,
                     systemPrompt: scrubbedAssembled.primarySystemPrompt,
                     userPrompt: contPayload,
-                    conversationHistory: scrubbedHistory,
+                    conversationHistory: activeScrubbedHistory,
                     signal,
-                    onChunk: makeChunkHandler(contRehydrator),
+                    onChunk: (c) => makeChunkHandler(contRehydrator)(c),
+                    onStreamReset: () => {
+                      contRehydrator = vault.createStreamingRehydrator();
+                      startStreamPass(contRehydrator, 'drafting_primary', true);
+                    },
                   });
                   flushStreamPass(contRehydrator);
                   recordUsageCall(
@@ -1252,6 +1336,10 @@ export class LegalAgentLoop {
                     });
                   if (extraFromCompletion.length > 0) {
                     vault.registerMatterRoster(matter, extraFromCompletion);
+                    activeScrubbedHistory = activeScrubbedHistory.map((m) => ({
+                      role: m.role,
+                      content: vault.scrub(m.content).scrubbedText,
+                    }));
                   }
                 }
               }
@@ -1341,7 +1429,7 @@ export class LegalAgentLoop {
           isRevisionPass: false,
           responseStyle: effectiveStyle,
           taskIntent,
-          conversationHistory: scrubbedHistory,
+          conversationHistory: activeScrubbedHistory,
         });
         candidateDraft = simulated.draftText;
         recordUsageCall(
@@ -1385,6 +1473,7 @@ export class LegalAgentLoop {
           { signal }
         );
         finalCitationAudit = verification.entries;
+        finalCitationAuditRef = finalCitationAudit;
         postDraftCitationDossier = verification.dossier
           ? vault.scrub(verification.dossier).scrubbedText
           : '';
@@ -1447,6 +1536,7 @@ export class LegalAgentLoop {
           scrubbedAssembled.opposingCounselSystemPrompt,
           scrubbedPrompt,
           safeCandidateDraft,
+          ...activeScrubbedHistory.map((m) => m.content),
           ...(postDraftCitationDossier ? [postDraftCitationDossier] : []),
           ...scrubbedToolCalls.map((tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`),
         ]);
@@ -1462,11 +1552,13 @@ export class LegalAgentLoop {
           config: advConfig,
           citationDossier: postDraftCitationDossier,
           citationAudit: finalCitationAudit,
+          conversationHistory: activeScrubbedHistory,
           signal,
+          onUsageCall: (call) => usageCalls.push(call),
         });
-        usageCalls.push(...gateResult.usageCalls);
 
         finalCitationAudit = gateResult.updatedCitationAudit;
+        finalCitationAuditRef = finalCitationAudit;
 
         const rehydratedReviews: AdversarialReviewRecord[] = gateResult.reviews.map(
           (rev) => ({
@@ -1491,6 +1583,7 @@ export class LegalAgentLoop {
         );
 
         allReviews.push(...rehydratedReviews);
+        allReviewsRef = allReviews;
         for (const rev of rehydratedReviews) {
           emit({
             phase: 'adversarial_review',
@@ -1536,20 +1629,30 @@ export class LegalAgentLoop {
                 `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${safeObjectionsFormatted}`,
                 completionInstruction,
               ].join('\n\n');
-              vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, revUserPayload]);
+              vault.assertNoLeaks([
+                scrubbedAssembled.primarySystemPrompt,
+                revUserPayload,
+                ...activeScrubbedHistory.map((m) => m.content),
+              ]);
 
-              const revRehydrator = vault.createStreamingRehydrator();
+              let revRehydrator = vault.createStreamingRehydrator();
+              inRevisionPass = true;
               startStreamPass(revRehydrator, 'revising_after_critique', true);
               const revRes = await this.llmClient.generateText({
                 provider: effectivePrimaryProvider,
                 model: effectivePrimaryModel,
                 systemPrompt: scrubbedAssembled.primarySystemPrompt,
                 userPrompt: revUserPayload,
-                conversationHistory: scrubbedHistory,
+                conversationHistory: activeScrubbedHistory,
                 signal,
-                onChunk: makeChunkHandler(revRehydrator),
+                onChunk: (c) => makeChunkHandler(revRehydrator)(c),
+                onStreamReset: () => {
+                  revRehydrator = vault.createStreamingRehydrator();
+                  startStreamPass(revRehydrator, 'revising_after_critique', true);
+                },
               });
               flushStreamPass(revRehydrator);
+              inRevisionPass = false;
               recordUsageCall(
                 'revision',
                 revRes.providerUsed || effectivePrimaryProvider,
@@ -1610,6 +1713,7 @@ export class LegalAgentLoop {
               if (isTurnCancelledError(revErr) || signal?.aborted) {
                 throw new TurnCancelledError();
               }
+              inRevisionPass = false;
               const rawErrMsg = (revErr as Error)?.message || '';
               if (/confidentiality|pii engine unavailable|outbound.*guard/i.test(rawErrMsg)) {
                 throw revErr;
@@ -1652,7 +1756,7 @@ export class LegalAgentLoop {
               objectionsToCure: gateResult.combinedObjections,
               responseStyle: effectiveStyle,
               taskIntent,
-              conversationHistory: scrubbedHistory,
+              conversationHistory: activeScrubbedHistory,
             });
             candidateDraft = revisedSim.draftText;
             revisedRedlineContent = revisedSim.proposedRedlineContent;
@@ -1772,6 +1876,7 @@ export class LegalAgentLoop {
             scrubbedAssembled.citationAuditorSystemPrompt,
             scrubbedPrompt,
             safeFinalDraft,
+            ...activeScrubbedHistory.map((m) => m.content),
             ...(scrubbedPostRevDossier ? [scrubbedPostRevDossier] : []),
             ...scrubbedPostRevTools.map(
               (tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`
@@ -1789,9 +1894,10 @@ export class LegalAgentLoop {
             config: { ...advConfig, mode: 'single_critic' },
             citationDossier: scrubbedPostRevDossier,
             citationAudit: mergedPostRevAudit,
+            conversationHistory: activeScrubbedHistory,
             signal,
+            onUsageCall: (call) => usageCalls.push(call),
           });
-          usageCalls.push(...postRevGate.usageCalls);
 
           const mergedById = new Map(mergedPostRevAudit.map((e) => [e.id, e]));
           finalCitationAudit = postRevGate.updatedCitationAudit.map((entry) => {
@@ -1803,6 +1909,7 @@ export class LegalAgentLoop {
             }
             return entry;
           });
+          finalCitationAuditRef = finalCitationAudit;
 
           if (postRevGate.hasReviewerError || postRevGate.combinedObjections.length > 0) {
             const postRevReviews: AdversarialReviewRecord[] = postRevGate.reviews.map(
@@ -1827,12 +1934,14 @@ export class LegalAgentLoop {
               })
             );
             allReviews.push(...postRevReviews);
+            allReviewsRef = allReviews;
             if (postRevGate.combinedObjections.length > 0) {
               revisionRoundsCompleted = 0;
             }
           }
         } else {
           finalCitationAudit = mergedPostRevAudit;
+          finalCitationAuditRef = finalCitationAudit;
         }
       }
 
@@ -1882,6 +1991,7 @@ export class LegalAgentLoop {
         toolCalls.push(directRedlineCall);
       }
 
+      const hasRecordedUsage = usageCalls.length > 0;
       const turnUsageMetrics = aggregateUsageCalls(
         usageCalls,
         effectivePrimaryProvider,
@@ -1902,7 +2012,7 @@ export class LegalAgentLoop {
         routeTier: selectedTier,
         routingLogId: decisionLog.id,
         piiAudit: decisionLog.piiAudit,
-        tokenUsage: turnUsageMetrics,
+        ...(hasRecordedUsage ? { tokenUsage: turnUsageMetrics } : {}),
         taskIntent,
         responseStyle: effectiveStyle,
         reviewModeUsed: advConfig.mode,
@@ -1917,33 +2027,35 @@ export class LegalAgentLoop {
 
       this.db.insertMessage(assistantMessage);
 
-      this.db.insertTurnUsage({
-        id: `usage-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        matterId,
-        issueId: effectiveIssueId,
-        messageId: assistantMessageId,
-        provider: effectivePrimaryProvider,
-        model: effectivePrimaryModel,
-        taskIntent,
-        responseStyle: effectiveStyle,
-        inputTokens: turnUsageMetrics.inputTokens,
-        outputTokens: turnUsageMetrics.outputTokens,
-        cachedTokens: turnUsageMetrics.cachedTokens,
-        totalTokens: turnUsageMetrics.totalTokens,
-        costUSD: turnUsageMetrics.estimatedCostUSD,
-        isEstimated: turnUsageMetrics.isEstimated,
-        callCount: turnUsageMetrics.callCount || usageCalls.length || 1,
-        calls: usageCalls,
-        createdAt: nowIso,
-      });
-
-      decisionLog.actualUsage = turnUsageMetrics;
-      decisionLog.usageCalls = usageCalls;
-      decisionLog.costEstimate = {
-        ...decisionLog.costEstimate,
-        selectedModelCostUSD: turnUsageMetrics.estimatedCostUSD,
-      };
-      this.db.updateRoutingDebugLog(decisionLog);
+      if (hasRecordedUsage) {
+        this.db.insertTurnUsage({
+          id: `usage-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          matterId,
+          issueId: effectiveIssueId,
+          messageId: assistantMessageId,
+          provider: effectivePrimaryProvider,
+          model: effectivePrimaryModel,
+          taskIntent,
+          responseStyle: effectiveStyle,
+          inputTokens: turnUsageMetrics.inputTokens,
+          outputTokens: turnUsageMetrics.outputTokens,
+          cachedTokens: turnUsageMetrics.cachedTokens,
+          totalTokens: turnUsageMetrics.totalTokens,
+          costUSD: turnUsageMetrics.estimatedCostUSD,
+          isEstimated: turnUsageMetrics.isEstimated,
+          callCount: turnUsageMetrics.callCount || usageCalls.length,
+          calls: usageCalls,
+          createdAt: nowIso,
+        });
+        reconcileDecisionLog(decisionLog, turnUsageMetrics, usageCalls);
+      } else if (primaryCallFailed) {
+        decisionLog.costEstimate = {
+          selectedModelCostUSD: 0,
+          frontierBaselineCostUSD: 0,
+          estimatedSavingsUSD: 0,
+        };
+        this.privacyRouter.getDebugLogger().updateDecision(decisionLog);
+      }
 
       const hasIncompleteReview = allReviews.some(
         (r) =>
@@ -1970,10 +2082,45 @@ export class LegalAgentLoop {
         if (activeRehydrator) {
           flushStreamPass(activeRehydrator);
         }
-        const partial = streamedRehydratedText.trim() || fallbackCompletedDraft.trim();
+        // If cancelled mid-revision after the primary draft already completed, preserve the full primary draft
+        const partial =
+          inRevisionPass && fallbackCompletedDraft.trim()
+            ? fallbackCompletedDraft.trim()
+            : streamedRehydratedText.trim() || fallbackCompletedDraft.trim();
         if (!partial) {
           if (userMessagePersisted) {
             this.db.deleteMessage(userMessage.id);
+          }
+          if (usageCalls.length > 0) {
+            const spentUsage = aggregateUsageCalls(
+              usageCalls,
+              effectivePrimaryProvider,
+              effectivePrimaryModel
+            );
+            const spentAt = new Date().toISOString();
+            this.db.insertTurnUsage({
+              id: `usage-cancel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              matterId,
+              issueId: effectiveIssueId,
+              provider: effectivePrimaryProvider,
+              model: effectivePrimaryModel,
+              taskIntent,
+              responseStyle: effectiveStyle,
+              inputTokens: spentUsage.inputTokens,
+              outputTokens: spentUsage.outputTokens,
+              cachedTokens: spentUsage.cachedTokens,
+              totalTokens: spentUsage.totalTokens,
+              costUSD: spentUsage.estimatedCostUSD,
+              isEstimated: spentUsage.isEstimated,
+              callCount: spentUsage.callCount || usageCalls.length,
+              calls: usageCalls,
+              createdAt: spentAt,
+            });
+            if (decisionLogRef) {
+              reconcileDecisionLog(decisionLogRef, spentUsage, usageCalls);
+            }
+          } else if (decisionLogRef) {
+            this.privacyRouter.getDebugLogger().deleteDecision(decisionLogRef.id);
           }
           emit({
             phase: 'cancelled',
@@ -2011,9 +2158,13 @@ export class LegalAgentLoop {
             : buildEstimatedUsage({
                 provider: effectivePrimaryProvider,
                 model: effectivePrimaryModel,
-                inputText: userPrompt,
+                inputText: primaryInputTextRef || userPrompt,
                 outputText: partial,
               });
+        const rehydratedPartialCitations =
+          vaultRef && finalCitationAuditRef.length > 0
+            ? this.rehydrateCitationAuditEntries(finalCitationAuditRef, vaultRef)
+            : undefined;
         const nowIso = new Date().toISOString();
         const partialMsg: LegalMessage = {
           id: assistantMessageId,
@@ -2033,7 +2184,10 @@ export class LegalAgentLoop {
           responseStyle: effectiveStyle,
           reviewModeUsed: advConfig.mode,
           toolCalls: toolCallsRef,
-          adversarialReviews: [],
+          adversarialReviews: allReviewsRef,
+          ...(rehydratedPartialCitations
+            ? { citationAudit: rehydratedPartialCitations }
+            : {}),
           revisionRoundsCompleted: 0,
           durationMs: Math.max(1, Date.now() - turnStartTime),
           createdAt: nowIso,
@@ -2053,11 +2207,14 @@ export class LegalAgentLoop {
           cachedTokens: partialUsage.cachedTokens,
           totalTokens: partialUsage.totalTokens,
           costUSD: partialUsage.estimatedCostUSD,
-          isEstimated: true,
-          callCount: Math.max(1, usageCalls.length),
+          isEstimated: partialUsage.isEstimated,
+          callCount: partialUsage.callCount || Math.max(1, usageCalls.length),
           calls: usageCalls.length > 0 ? usageCalls : undefined,
           createdAt: nowIso,
         });
+        if (decisionLogRef) {
+          reconcileDecisionLog(decisionLogRef, partialUsage, usageCalls);
+        }
         emit({
           phase: 'cancelled',
           statusText: 'Generation stopped — partial response preserved.',
@@ -2081,10 +2238,12 @@ export class LegalAgentLoop {
   async retryMessageReview(params: {
     matterId: string;
     messageId: string;
+    turnId?: string;
     signal?: AbortSignal;
     onProgress?: (event: AgentProgressEvent) => void;
+    onStreamChunk?: (event: AgentStreamChunkEvent) => void;
   }): Promise<LegalMessage> {
-    const { matterId, messageId, signal, onProgress } = params;
+    const { matterId, messageId, turnId = `review-${messageId}`, signal, onProgress, onStreamChunk } = params;
     const emit = (event: Omit<AgentProgressEvent, 'matterId'>) => {
       onProgress?.({ matterId, ...event });
     };
@@ -2098,17 +2257,27 @@ export class LegalAgentLoop {
       throw new Error(`Assistant message not found in matter ${matterId}: ${messageId}`);
     }
 
-    const threadMessages = this.db.listMessages(matterId, targetMsg.issueId);
-    const targetIdx = threadMessages.findIndex((m) => m.id === messageId);
-    const precedingUserMsg =
-      targetIdx > 0
-        ? [...threadMessages.slice(0, targetIdx)]
-            .reverse()
-            .find((m) => m.role === 'user')
-        : undefined;
+    const workstreamMessages = this.db.listWorkstreamMessages(matterId, targetMsg.issueId);
+    const targetIdx = workstreamMessages.findIndex((m) => m.id === messageId);
+    const priorMessages = targetIdx > 0 ? workstreamMessages.slice(0, targetIdx) : [];
+    const precedingUserMsg = [...priorMessages]
+      .reverse()
+      .find((m) => m.role === 'user');
     const userPrompt =
       precedingUserMsg?.content ||
       'Verify citations and complete adversarial review for this legal draft.';
+
+    const privacySettings = this.db.getPrivacyRoutingSettings();
+    const configuredCorpusBudget = clampCorpusTokenBudget(
+      privacySettings.corpusTokenBudget
+    );
+    const historyBudget = Math.min(
+      12000,
+      Math.max(4000, Math.floor(configuredCorpusBudget * 0.35))
+    );
+    const priorHistory = buildScopedConversationHistory(priorMessages, {
+      maxTokens: historyBudget,
+    });
 
     const docs = this.db.listDocuments(matterId);
     const promptSettings = this.db.getSystemPromptSettings();
@@ -2136,15 +2305,17 @@ export class LegalAgentLoop {
       matter,
       userPrompt,
       corpusExcerpts: toolContextStr,
+      conversationHistory: priorHistory.messages,
       systemPrompts: assembled,
       documentFilenames: docs.map((d) => d.fileName),
-      turnNumber: threadMessages.length + 1,
+      turnNumber: workstreamMessages.length + 1,
       overrideProvider: effectiveConfig.primaryProvider,
       overrideModel: effectiveConfig.primaryModel,
       persistLog: false,
     });
 
-    const { scrubbedPrompt, vault } = routingResult;
+    const { scrubbedPrompt, scrubbedCorpus, scrubbedHistory, vault } = routingResult;
+    this.db.saveMatterPiiVaultCipher(matter.id, vault.exportVaultEncrypted());
     const scrubbedAssembled = routingResult.scrubbedSystemPrompts
       ? {
           ...assembled,
@@ -2205,6 +2376,7 @@ export class LegalAgentLoop {
       scrubbedAssembled.opposingCounselSystemPrompt,
       scrubbedPrompt,
       safeDraft,
+      ...scrubbedHistory.map((m) => m.content),
       ...(scrubbedDossier ? [scrubbedDossier] : []),
       ...scrubbedToolCalls.map((tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`),
     ]);
@@ -2214,6 +2386,7 @@ export class LegalAgentLoop {
       statusText: 'Retrying Multi-LLM Adversarial Peer Review...',
     });
 
+    const reviewCalls: UsageCallBreakdown[] = [];
     const gateResult = await this.adversarialCoordinator.runAdversarialGate({
       messageId,
       round: 1,
@@ -2225,10 +2398,142 @@ export class LegalAgentLoop {
       config: effectiveConfig,
       citationDossier: scrubbedDossier,
       citationAudit: verification.entries,
+      conversationHistory: scrubbedHistory,
       signal,
+      onUsageCall: (call) => reviewCalls.push(call),
     });
 
-    const reviewCalls = gateResult.usageCalls || [];
+    let updatedContent: string | undefined;
+    let updatedInitialDraft: string | undefined;
+    let updatedRevisionRounds: number | undefined;
+    let finalCitationAudit = gateResult.updatedCitationAudit;
+
+    if (
+      gateResult.requiresRevision &&
+      effectiveConfig.maxRevisionRounds >= 1 &&
+      !signal?.aborted &&
+      this.llmClient.hasLiveCredentials(effectiveConfig.primaryProvider)
+    ) {
+      try {
+        emit({
+          phase: 'revising_after_critique',
+          statusText: `Revising response to cure ${gateResult.combinedObjections.length} peer review objection(s)...`,
+        });
+        const objectionsFormatted = gateResult.combinedObjections
+          .map(
+            (o, i) =>
+              `${i + 1}. [${o.category}] (${o.location}): ${o.critique}\n   Required Fix: ${o.requiredFix}`
+          )
+          .join('\n');
+        const safeObjections = vault.scrub(objectionsFormatted).scrubbedText;
+        const revPayload = [
+          `ORIGINAL ATTORNEY PROMPT:\n${scrubbedPrompt}`,
+          `RETRIEVED RECORD:\n${scrubbedCorpus}`,
+          `CURRENT RESPONSE:\n${safeDraft}`,
+          `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${safeObjections}`,
+          `Produce the COMPLETE revised legal response curing every objection above while preserving accurate record pinpoints and citations.`,
+        ].join('\n\n');
+        vault.assertNoLeaks([
+          scrubbedAssembled.primarySystemPrompt,
+          revPayload,
+          ...scrubbedHistory.map((m) => m.content),
+        ]);
+        let revRehydrator = vault.createStreamingRehydrator();
+        let revStreamed = '';
+        onStreamChunk?.({
+          turnId,
+          matterId,
+          issueId: targetMsg.issueId,
+          phase: 'revising_after_critique',
+          delta: '',
+          fullText: '',
+          reset: true,
+        });
+        const revRes = await this.llmClient.generateText({
+          provider: effectiveConfig.primaryProvider,
+          model: effectiveConfig.primaryModel,
+          systemPrompt: scrubbedAssembled.primarySystemPrompt,
+          userPrompt: revPayload,
+          conversationHistory: scrubbedHistory,
+          signal,
+          onChunk: (chunk) => {
+            const delta = revRehydrator.push(chunk);
+            if (!delta) return;
+            revStreamed += delta;
+            onStreamChunk?.({
+              turnId,
+              matterId,
+              issueId: targetMsg.issueId,
+              phase: 'revising_after_critique',
+              delta,
+              fullText: revStreamed,
+            });
+          },
+          onStreamReset: () => {
+            revRehydrator = vault.createStreamingRehydrator();
+            revStreamed = '';
+            onStreamChunk?.({
+              turnId,
+              matterId,
+              issueId: targetMsg.issueId,
+              phase: 'revising_after_critique',
+              delta: '',
+              fullText: '',
+              reset: true,
+            });
+          },
+        });
+        const tail = revRehydrator.flush();
+        if (tail) {
+          revStreamed += tail;
+          onStreamChunk?.({
+            turnId,
+            matterId,
+            issueId: targetMsg.issueId,
+            phase: 'revising_after_critique',
+            delta: tail,
+            fullText: revStreamed,
+          });
+        }
+        const revMetrics =
+          revRes.usage ||
+          buildEstimatedUsage({
+            provider: effectiveConfig.primaryProvider,
+            model: effectiveConfig.primaryModel,
+            inputText: `${scrubbedAssembled.primarySystemPrompt}\n${revPayload}`,
+            outputText: revRes.text || '',
+          });
+        reviewCalls.push({
+          role: 'revision',
+          provider: revRes.providerUsed || effectiveConfig.primaryProvider,
+          model: revRes.modelUsed || effectiveConfig.primaryModel,
+          inputTokens: revMetrics.inputTokens,
+          outputTokens: revMetrics.outputTokens,
+          cachedTokens: revMetrics.cachedTokens,
+          costUSD: revMetrics.estimatedCostUSD,
+          isEstimated: revMetrics.isEstimated,
+        });
+        const revTrimmed = (revRes.text || '').trim();
+        if (revTrimmed.length > 0) {
+          updatedContent = this.privacyRouter.rehydrate(revTrimmed, vault);
+          updatedInitialDraft = targetMsg.initialDraftBeforeReview || targetMsg.content;
+          updatedRevisionRounds = (targetMsg.revisionRoundsCompleted || 0) + 1;
+        }
+      } catch (revErr) {
+        const rawErrMsg = (revErr as Error)?.message || '';
+        if (/confidentiality|pii engine unavailable|outbound.*guard/i.test(rawErrMsg)) {
+          throw revErr;
+        }
+        // On revision error or cancel, keep original response content and still persist completed reviews
+        emit({
+          phase: isTurnCancelledError(revErr) || signal?.aborted ? 'cancelled' : 'adversarial_review',
+          statusText: isTurnCancelledError(revErr) || signal?.aborted
+            ? 'Revision stopped — original response and completed peer reviews preserved.'
+            : `Revision pass failed (${rawErrMsg.replace(/[\r\n]+/g, ' ').trim()}); keeping original response with peer review objections.`,
+        });
+      }
+    }
+
     const reviewUsage = aggregateUsageCalls(
       reviewCalls,
       effectiveConfig.citationAuditorProvider,
@@ -2250,26 +2555,56 @@ export class LegalAgentLoop {
         }
       : reviewUsage;
 
+    let combinedCallsForLog: UsageCallBreakdown[] = reviewCalls;
     if (reviewCalls.length > 0) {
-      this.db.insertTurnUsage({
-        id: `usage-review-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        matterId,
-        issueId: targetMsg.issueId,
-        messageId,
-        provider: effectiveConfig.citationAuditorProvider,
-        model: effectiveConfig.citationAuditorModel,
-        taskIntent: targetMsg.taskIntent || 'formal_draft',
-        responseStyle: targetMsg.responseStyle || 'standard',
-        inputTokens: reviewUsage.inputTokens,
-        outputTokens: reviewUsage.outputTokens,
-        cachedTokens: reviewUsage.cachedTokens,
-        totalTokens: reviewUsage.totalTokens,
-        costUSD: reviewUsage.estimatedCostUSD,
-        isEstimated: reviewUsage.isEstimated,
-        callCount: reviewCalls.length,
-        calls: reviewCalls,
-        createdAt: new Date().toISOString(),
-      });
+      const existingLedger = this.db.getTurnUsageByMessageId(messageId);
+      if (existingLedger) {
+        combinedCallsForLog = [...(existingLedger.calls || []), ...reviewCalls];
+        this.db.insertTurnUsage({
+          ...existingLedger,
+          inputTokens: existingLedger.inputTokens + reviewUsage.inputTokens,
+          outputTokens: existingLedger.outputTokens + reviewUsage.outputTokens,
+          cachedTokens: existingLedger.cachedTokens + reviewUsage.cachedTokens,
+          totalTokens: existingLedger.totalTokens + reviewUsage.totalTokens,
+          costUSD: Number((existingLedger.costUSD + reviewUsage.estimatedCostUSD).toFixed(6)),
+          isEstimated: existingLedger.isEstimated || reviewUsage.isEstimated,
+          callCount: existingLedger.callCount + reviewCalls.length,
+          calls: combinedCallsForLog,
+        });
+      } else {
+        this.db.insertTurnUsage({
+          id: `usage-review-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          matterId,
+          issueId: targetMsg.issueId,
+          messageId,
+          provider: effectiveConfig.citationAuditorProvider,
+          model: effectiveConfig.citationAuditorModel,
+          taskIntent: targetMsg.taskIntent || 'formal_draft',
+          responseStyle: targetMsg.responseStyle || 'standard',
+          inputTokens: reviewUsage.inputTokens,
+          outputTokens: reviewUsage.outputTokens,
+          cachedTokens: reviewUsage.cachedTokens,
+          totalTokens: reviewUsage.totalTokens,
+          costUSD: reviewUsage.estimatedCostUSD,
+          isEstimated: reviewUsage.isEstimated,
+          callCount: reviewCalls.length,
+          calls: reviewCalls,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
+      if (targetMsg.routingLogId) {
+        const existingLog = this.db.getRoutingDebugLog(targetMsg.routingLogId);
+        if (existingLog) {
+          existingLog.actualUsage = mergedUsage;
+          existingLog.usageCalls = combinedCallsForLog;
+          existingLog.costEstimate = {
+            ...existingLog.costEstimate,
+            selectedModelCostUSD: mergedUsage.estimatedCostUSD,
+          };
+          this.privacyRouter.getDebugLogger().updateDecision(existingLog);
+        }
+      }
     }
 
     const rehydratedReviews: AdversarialReviewRecord[] = gateResult.reviews.map(
@@ -2292,7 +2627,7 @@ export class LegalAgentLoop {
     );
 
     const rehydratedCitationAudit = this.rehydrateCitationAuditEntries(
-      gateResult.updatedCitationAudit,
+      finalCitationAudit,
       vault
     );
 
@@ -2301,6 +2636,13 @@ export class LegalAgentLoop {
       citationAudit: rehydratedCitationAudit,
       toolCalls: updatedToolCalls,
       ...(reviewCalls.length > 0 ? { tokenUsage: mergedUsage } : {}),
+      ...(updatedContent !== undefined ? { content: updatedContent } : {}),
+      ...(updatedInitialDraft !== undefined
+        ? { initialDraftBeforeReview: updatedInitialDraft }
+        : {}),
+      ...(updatedRevisionRounds !== undefined
+        ? { revisionRoundsCompleted: updatedRevisionRounds }
+        : {}),
     });
 
     emit({

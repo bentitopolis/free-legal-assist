@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -316,6 +316,9 @@ export const RoutingDebugDrawer: React.FC<RoutingDebugDrawerProps> = ({
   const [selectedLogId, setSelectedLogId] = useState<string | null>(
     recentLogs[0]?.id ?? null
   );
+  useEffect(() => {
+    setSelectedLogId(recentLogs[0]?.id ?? null);
+  }, [recentLogs[0]?.id]);
   const [isExporting, setIsExporting] = useState(false);
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
   const [repickingRole, setRepickingRole] = useState<string | null>(null);

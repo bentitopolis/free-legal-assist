@@ -201,6 +201,7 @@ export class LocalPrivacyModelRouter {
       userPrompt,
       corpusExcerpt: corpusExcerpts,
       hasPriorWorkProduct,
+      taskIntent,
     });
 
     // 7. Policy resolution

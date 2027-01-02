@@ -61,7 +61,13 @@ export function getModelPricing(
       cachedInputPerMillionUSD: 0.15,
     };
   }
-  if (m.includes('sol') || m.includes('gpt-6.2') || m.includes('gpt-5-pro')) {
+  if (
+    m.includes('sol') ||
+    m.includes('gpt-6.2') ||
+    m.includes('gpt-5-pro') ||
+    m.includes('o1-pro') ||
+    m.includes('o3-pro')
+  ) {
     return {
       inputPerMillionUSD: 5,
       outputPerMillionUSD: 15,
@@ -84,7 +90,14 @@ export function getModelPricing(
       cachedInputPerMillionUSD: 0.0375,
     };
   }
-  if (m.includes('gemini-4') || m.includes('gemini-3') || m.includes('gemini-2') || m.includes('gemini') || m.includes('pro')) {
+  if (
+    m.includes('gemini-4') ||
+    m.includes('gemini-3') ||
+    m.includes('gemini-2') ||
+    m.includes('gemini') ||
+    provider === 'gemini' ||
+    provider === 'agy-acp'
+  ) {
     return {
       inputPerMillionUSD: 1.25,
       outputPerMillionUSD: 10,

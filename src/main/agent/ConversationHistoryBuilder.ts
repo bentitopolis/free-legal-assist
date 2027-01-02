@@ -126,14 +126,19 @@ export function buildScopedConversationHistory(
   const maxTokens = Math.max(1000, options?.maxTokens ?? DEFAULT_HISTORY_MAX_TOKENS);
   const maxMessageTokens = Math.max(600, Math.floor(maxTokens * 0.45));
 
-  const valid = (rawMessages || []).filter((m) => {
+  const valid: LegalMessage[] = [];
+  for (const m of rawMessages || []) {
     const content = (m.content || '').trim();
-    if (!content) return false;
+    if (!content) continue;
     if (m.role === 'assistant' && content.startsWith('### Model Call Error')) {
-      return false;
+      // Drop the failed user prompt paired with this synthetic error card so alternation stays clean
+      if (valid.length > 0 && valid[valid.length - 1].role === 'user') {
+        valid.pop();
+      }
+      continue;
     }
-    return true;
-  });
+    valid.push(m);
+  }
 
   if (valid.length === 0) {
     return {
@@ -161,6 +166,13 @@ export function buildScopedConversationHistory(
   const maxMessages =
     options?.maxTurns && options.maxTurns > 0 ? options.maxTurns * 2 : valid.length;
 
+  const lastAssistantIdx = (() => {
+    for (let i = valid.length - 1; i >= 0; i--) {
+      if (valid[i].role === 'assistant') return i;
+    }
+    return -1;
+  })();
+
   const selected: Array<{ original: LegalMessage; content: string; tokens: number }> = [];
   let usedTokens = 0;
   let cutoffIndex = valid.length;
@@ -170,20 +182,25 @@ export function buildScopedConversationHistory(
       break;
     }
     const msg = valid[i];
+    const willHaveEarlier = i > 0;
+    const effectiveLimit = willHaveEarlier
+      ? Math.max(800, maxTokens - SUMMARY_RESERVE_TOKENS)
+      : maxTokens;
+
     let text = msg.content.trim();
     let tokens = estimateTokens(text);
-    if (msg.role === 'assistant' && tokens > maxMessageTokens) {
-      text = condenseOversizedAssistantContent(text, maxMessageTokens * 4);
+    const perMessageLimit =
+      msg.role === 'assistant' && i === lastAssistantIdx
+        ? Math.max(maxMessageTokens, Math.floor(effectiveLimit * 0.85))
+        : maxMessageTokens;
+
+    if (msg.role === 'assistant' && tokens > perMessageLimit) {
+      text = condenseOversizedAssistantContent(text, perMessageLimit * 4);
       tokens = estimateTokens(text);
     } else if (msg.role === 'user' && tokens > maxMessageTokens) {
       text = `${text.slice(0, maxMessageTokens * 4).trimEnd()}\n[... truncated to context budget ...]`;
       tokens = estimateTokens(text);
     }
-
-    const willHaveEarlier = i > 0;
-    const effectiveLimit = willHaveEarlier
-      ? Math.max(800, maxTokens - SUMMARY_RESERVE_TOKENS)
-      : maxTokens;
 
     if (selected.length > 0 && usedTokens + tokens > effectiveLimit) {
       break;

@@ -5,7 +5,10 @@ import fs from 'node:fs';
 import { LegalDatabase, SecretEncryptor } from './db/database';
 import { LegalAgentLoop } from './agent/LegalAgentLoop';
 import { PromptAssembler } from './agent/PromptAssembler';
-import { CliAgentDriverManager } from './agent/providers/CliAgentDriverManager';
+import {
+  CliAgentDriverManager,
+  isTurnCancelledError,
+} from './agent/providers/CliAgentDriverManager';
 import { AncillaryModelManager } from './agent/providers/AncillaryModelManager';
 import {
   exportDocxBuffer,
@@ -691,13 +694,37 @@ function registerIpcHandlers(): void {
         messageId: string;
       }
     ) => {
-      await agentLoop.retryMessageReview({
+      const turnId = `review-${payload.messageId}`;
+      const controller = new AbortController();
+      activeTurnControllers.set(turnId, {
+        controller,
         matterId: payload.matterId,
-        messageId: payload.messageId,
-        onProgress: (progressEvent) => {
-          mainWindow?.webContents.send('legal:agent-progress', progressEvent);
-        },
       });
+      try {
+        await agentLoop.retryMessageReview({
+          matterId: payload.matterId,
+          messageId: payload.messageId,
+          turnId,
+          signal: controller.signal,
+          onProgress: (progressEvent) => {
+            mainWindow?.webContents.send('legal:agent-progress', progressEvent);
+          },
+          onStreamChunk: (streamEvent) => {
+            mainWindow?.webContents.send('legal:agent-stream-chunk', streamEvent);
+          },
+        });
+      } catch (err) {
+        if (!isTurnCancelledError(err)) {
+          throw err;
+        }
+        mainWindow?.webContents.send('legal:agent-progress', {
+          matterId: payload.matterId,
+          phase: 'cancelled',
+          statusText: 'Peer review stopped.',
+        });
+      } finally {
+        activeTurnControllers.delete(turnId);
+      }
       return buildBootstrapState();
     }
   );

@@ -1,4 +1,4 @@
-import { RouteTier } from '../../../shared/types';
+import { RouteTier, TaskIntentClass } from '../../../shared/types';
 
 export interface ComplexityClassificationResult {
   inferredIntent: string;
@@ -19,19 +19,27 @@ export class OnnxRouterEngine {
     userPrompt: string;
     corpusExcerpt?: string;
     hasPriorWorkProduct?: boolean;
+    taskIntent?: TaskIntentClass;
   }): Promise<ComplexityClassificationResult> {
-    const { userPrompt, corpusExcerpt = '', hasPriorWorkProduct = false } = params;
+    const {
+      userPrompt,
+      corpusExcerpt = '',
+      hasPriorWorkProduct = false,
+      taskIntent,
+    } = params;
     return this.deterministicLegalClassifier(
       userPrompt,
       corpusExcerpt,
-      hasPriorWorkProduct
+      hasPriorWorkProduct,
+      taskIntent
     );
   }
 
   private deterministicLegalClassifier(
     userPrompt: string,
     corpusExcerpt: string,
-    hasPriorWorkProduct = false
+    hasPriorWorkProduct = false,
+    taskIntent?: TaskIntentClass
   ): ComplexityClassificationResult {
     const combined = `${userPrompt} ${corpusExcerpt}`.toLowerCase();
     const promptLower = userPrompt.toLowerCase();
@@ -58,7 +66,29 @@ export class OnnxRouterEngine {
         promptLower
       );
 
+    // Align with MultiLLMClient.classifyTaskIntent() when caller supplies taskIntent
+    if (
+      !isCitationFormat &&
+      (taskIntent === 'lookup_extract' || taskIntent === 'summarize_advisory')
+    ) {
+      const isLookup = taskIntent === 'lookup_extract';
+      return {
+        inferredIntent: taskIntent,
+        onnxComplexityScore: isLookup ? 0.24 : 0.3,
+        onnxLogits: {
+          LOCAL_PRIVATE: 0,
+          FAST_ECONOMY: isLookup ? 0.78 : 0.74,
+          FRONTIER_REASONING: isLookup ? 0.22 : 0.26,
+        },
+        decisionReason: isLookup
+          ? 'Targeted record lookup / extraction suited for fast single-pass model'
+          : 'Focused summary or advisory inquiry suited for fast economy model',
+        recommendedTier: 'FAST_ECONOMY',
+      };
+    }
+
     const isSubstantiveDraftOrPleading =
+      taskIntent === 'formal_draft' ||
       isIterativeDraftRefinement ||
       /\b(draft|write|prepare|compose|redline|revise|rewrite|argue|challenge|audit|analyze|complaint|motion|brief|memorandum|memo|petition|pleading|demand letter|summary judgment|counterclaim|answer|objection|suppress|dismiss|exit order|art\.\s*11|article\s*11|unconstitutional)\b/i.test(
         promptLower

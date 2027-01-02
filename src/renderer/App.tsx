@@ -1087,13 +1087,24 @@ export const App: React.FC = () => {
   const [turnResponseStyle, setTurnResponseStyle] =
     useState<ResponseStylePreset>('standard');
   const [isCancellingTurn, setIsCancellingTurn] = useState(false);
-  const [streamingText, setStreamingText] = useState('');
-  const [streamingPhase, setStreamingPhase] = useState<AgentLoopPhase | null>(null);
-  const [budgetAlertDismissed, setBudgetAlertDismissed] = useState(false);
+  const [activeStreamTurn, setActiveStreamTurn] = useState<{
+    turnId: string;
+    matterId: string;
+    issueId?: string;
+    userPrompt: string;
+    text: string;
+    phase: AgentLoopPhase | null;
+  } | null>(null);
+  const [dismissedBudgetAlertKey, setDismissedBudgetAlertKey] = useState<string | null>(
+    null
+  );
   const activeTurnIdRef = useRef<string | null>(null);
+  const activeReviewTurnIdRef = useRef<string | null>(null);
   const lastSubmittedPromptRef = useRef<string>('');
   const activeMatterIdRef = useRef<string>('');
   const activeIssueIdRef = useRef<string | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const messagesBottomRef = useRef<HTMLDivElement | null>(null);
 
   // Modals & UI drawers
   const [isConnectAgentsOpen, setIsConnectAgentsOpen] = useState(false);
@@ -1195,6 +1206,9 @@ export const App: React.FC = () => {
 
   const handleRetryMessageReview = async (messageId: string) => {
     if (!activeMatter || retryingReviewMsgIds[messageId]) return;
+    const reviewTurnId = `review-${messageId}`;
+    activeReviewTurnIdRef.current = reviewTurnId;
+    setIsCancellingTurn(false);
     setRetryingReviewMsgIds((prev) => ({ ...prev, [messageId]: true }));
     try {
       const updated = await ipcBridge.retryMessageReview({
@@ -1210,7 +1224,12 @@ export const App: React.FC = () => {
           : 'Failed to retry adversarial peer review.'
       );
     } finally {
+      if (activeReviewTurnIdRef.current === reviewTurnId) {
+        activeReviewTurnIdRef.current = null;
+      }
+      setIsCancellingTurn(false);
       setRetryingReviewMsgIds((prev) => ({ ...prev, [messageId]: false }));
+      setActiveStreamTurn((prev) => (prev?.turnId === reviewTurnId ? null : prev));
     }
   };
 
@@ -1542,15 +1561,32 @@ export const App: React.FC = () => {
     });
 
     const unsubscribeStream = ipcBridge.onAgentStreamChunk((evt) => {
-      if (activeMatterIdRef.current && evt.matterId !== activeMatterIdRef.current) {
+      if (
+        evt.turnId !== activeTurnIdRef.current &&
+        evt.turnId !== activeReviewTurnIdRef.current
+      ) {
         return;
       }
-      const curIssue = activeIssueIdRef.current || undefined;
-      if ((evt.issueId || undefined) !== curIssue) {
-        return;
-      }
-      setStreamingPhase(evt.phase);
-      setStreamingText(evt.fullText);
+      setActiveStreamTurn((prev) => {
+        if (prev && prev.turnId === evt.turnId) {
+          return {
+            ...prev,
+            phase: evt.phase,
+            text: evt.fullText,
+          };
+        }
+        return {
+          turnId: evt.turnId,
+          matterId: evt.matterId,
+          issueId: evt.issueId,
+          userPrompt:
+            evt.turnId === activeTurnIdRef.current
+              ? lastSubmittedPromptRef.current
+              : '',
+          text: evt.fullText,
+          phase: evt.phase,
+        };
+      });
     });
 
     const unsubscribeFolderSync = ipcBridge.onMatterFolderSynced((evt) => {
@@ -1587,6 +1623,21 @@ export const App: React.FC = () => {
       setTurnResponseStyle(state.privacyRoutingSettings.defaultResponseStyle);
     }
   }, [state?.privacyRoutingSettings?.defaultResponseStyle]);
+
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el || !activeStreamTurn) return;
+    if (
+      activeStreamTurn.matterId !== activeMatterIdRef.current ||
+      (activeStreamTurn.issueId || null) !== (activeIssueIdRef.current || null)
+    ) {
+      return;
+    }
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (activeStreamTurn.text.length === 0 || distFromBottom < 220) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [activeStreamTurn?.turnId, activeStreamTurn?.text]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1808,12 +1859,22 @@ export const App: React.FC = () => {
     const effectiveSearchRecord =
       options?.searchMatterRecord ?? searchMatterRecordMode;
     const effectiveStyle = options?.responseStyle ?? turnResponseStyle;
+    const resolvedIssueId =
+      options?.issueId !== undefined
+        ? options.issueId
+        : state.activeIssueId || undefined;
     const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     activeTurnIdRef.current = turnId;
     lastSubmittedPromptRef.current = text;
     setIsCancellingTurn(false);
-    setStreamingText('');
-    setStreamingPhase(null);
+    setActiveStreamTurn({
+      turnId,
+      matterId: targetMatterId,
+      issueId: resolvedIssueId,
+      userPrompt: text,
+      text: '',
+      phase: 'assembling_prompt',
+    });
     setIsRunningTurn(true);
     setLiveProgress({
       matterId: targetMatterId,
@@ -1827,7 +1888,7 @@ export const App: React.FC = () => {
       const updated = await ipcBridge.runTurn({
         turnId,
         matterId: targetMatterId,
-        issueId: options?.issueId !== undefined ? options.issueId : state.activeIssueId || undefined,
+        issueId: resolvedIssueId,
         userPrompt: text,
         searchMatterRecord: effectiveSearchRecord,
         responseStyle: effectiveStyle,
@@ -1841,22 +1902,25 @@ export const App: React.FC = () => {
     } catch (err) {
       alert(`Agent Loop Error: ${(err as Error).message}`);
     } finally {
-      activeTurnIdRef.current = null;
+      if (activeTurnIdRef.current === turnId) {
+        activeTurnIdRef.current = null;
+      }
       setIsCancellingTurn(false);
-      setStreamingText('');
-      setStreamingPhase(null);
+      setActiveStreamTurn((prev) => (prev?.turnId === turnId ? null : prev));
       setIsRunningTurn(false);
       setLiveProgress(null);
     }
   };
 
   const handleCancelTurn = async () => {
-    if (!isRunningTurn || isCancellingTurn) return;
+    const activeTurnId = activeTurnIdRef.current || activeReviewTurnIdRef.current;
+    const hasRetryingReview = Object.values(retryingReviewMsgIds).some(Boolean);
+    if ((!isRunningTurn && !hasRetryingReview) || isCancellingTurn) return;
     setIsCancellingTurn(true);
     try {
       await ipcBridge.cancelTurn({
-        turnId: activeTurnIdRef.current || undefined,
-        matterId: activeMatter?.id,
+        turnId: activeTurnId || undefined,
+        matterId: activeTurnId ? undefined : activeMatter?.id,
       });
     } catch {
       setIsCancellingTurn(false);
@@ -2737,7 +2801,10 @@ export const App: React.FC = () => {
         </header>
 
         {/* Scrollable Legal Conversation Stream */}
-        <div className="flex-1 overflow-y-auto px-6 py-8 select-text">
+        <div
+          ref={chatScrollRef}
+          className="flex-1 overflow-y-auto px-6 py-8 select-text"
+        >
           <div className="max-w-[760px] mx-auto space-y-8">
             {!activeMatter ? (
               <div className="my-16 p-8 rounded-2xl bg-[#121216] border border-white/[0.06] text-center space-y-4">
@@ -3848,43 +3915,53 @@ export const App: React.FC = () => {
                 );
               })}
 
-            {/* Live Turn Progress & Streaming Response Preview */}
-            {isRunningTurn && (
-              <div className="space-y-3 py-2">
-                {liveProgress && (
-                  <div className="flex items-center gap-2.5 text-xs text-zinc-400">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-300" />
-                    <span>{liveProgress.statusText}</span>
-                    {liveProgress.detailText && (
-                      <span className="text-zinc-600">• {liveProgress.detailText}</span>
-                    )}
-                  </div>
-                )}
-                {streamingText.length > 0 && (
-                  <div className="p-4 rounded-2xl bg-[#111116] border border-white/[0.07] space-y-2">
-                    <div className="text-[10.5px] uppercase tracking-wider text-amber-300/90 font-semibold flex items-center gap-1.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                      <span>
-                        {streamingPhase === 'revising_after_critique'
-                          ? 'Revising after Peer Review...'
-                          : 'Streaming response...'}
-                      </span>
+            {/* Live Turn Progress & Streaming Response Preview (strictly scoped to active Matter & Case Issue) */}
+            {activeStreamTurn &&
+              activeStreamTurn.matterId === activeMatter?.id &&
+              (activeStreamTurn.issueId || null) === (state.activeIssueId || null) && (
+                <div className="space-y-4 py-2">
+                  {activeStreamTurn.userPrompt && (
+                    <div className="flex justify-end">
+                      <div className="max-w-xl px-4 py-2.5 rounded-2xl bg-[#1c1c22] border border-white/[0.06] text-zinc-200 text-[13.5px] leading-relaxed">
+                        {activeStreamTurn.userPrompt}
+                      </div>
                     </div>
-                    <MemoizedLegalContent
-                      content={streamingText}
-                      msgId="live-streaming"
-                      citationAudit={[]}
-                      documents={state.documents}
-                      activePopoverKeyForMsg={null}
-                      onTogglePopover={() => {}}
-                      onOpenExternalUrl={handleOpenExternalUrl}
-                      onOpenSourcePinpoint={handleOpenSourcePinpoint}
-                      onOpenQuoteInSource={handleOpenQuoteInSource}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+                  {liveProgress && liveProgress.matterId === activeMatter?.id && (
+                    <div className="flex items-center gap-2.5 text-xs text-zinc-400">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-300" />
+                      <span>{liveProgress.statusText}</span>
+                      {liveProgress.detailText && (
+                        <span className="text-zinc-600">• {liveProgress.detailText}</span>
+                      )}
+                    </div>
+                  )}
+                  {activeStreamTurn.text.length > 0 && (
+                    <div className="p-4 rounded-2xl bg-[#111116] border border-white/[0.07] space-y-2">
+                      <div className="text-[10.5px] uppercase tracking-wider text-amber-300/90 font-semibold flex items-center gap-1.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                        <span>
+                          {activeStreamTurn.phase === 'revising_after_critique'
+                            ? 'Revising after Peer Review...'
+                            : 'Streaming response...'}
+                        </span>
+                      </div>
+                      <MemoizedLegalContent
+                        content={activeStreamTurn.text}
+                        msgId="live-streaming"
+                        citationAudit={[]}
+                        documents={state.documents}
+                        activePopoverKeyForMsg={null}
+                        onTogglePopover={() => {}}
+                        onOpenExternalUrl={handleOpenExternalUrl}
+                        onOpenSourcePinpoint={handleOpenSourcePinpoint}
+                        onOpenQuoteInSource={handleOpenQuoteInSource}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            <div ref={messagesBottomRef} />
           </div>
         </div>
 
@@ -3894,38 +3971,46 @@ export const App: React.FC = () => {
           className="px-6 pb-5 pt-2 bg-gradient-to-t from-[#0b0b0e] via-[#0b0b0e] to-transparent shrink-0"
         >
           <div className="max-w-[760px] mx-auto space-y-2 relative">
-            {state.usageSummary?.budgetAlertTriggered && !budgetAlertDismissed && (
-              <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-rose-950/50 border border-rose-500/35 text-[11px] text-rose-200">
-                <div className="flex items-center gap-2 min-w-0">
-                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                  <span className="truncate">
-                    Monthly spend ({state.usageSummary.monthHasEstimated ? 'Est. ' : ''}$
-                    {state.usageSummary.monthCostUSD.toFixed(2)}) reached your $
-                    {state.usageSummary.monthlyBudgetUSD?.toFixed(2)} budget alert.
-                  </span>
+            {(() => {
+              const currentBudgetAlertKey = state.usageSummary?.budgetAlertTriggered
+                ? `${state.usageSummary.currentMonthKey}:${state.usageSummary.monthlyBudgetUSD}`
+                : null;
+              if (!currentBudgetAlertKey || dismissedBudgetAlertKey === currentBudgetAlertKey) {
+                return null;
+              }
+              return (
+                <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-rose-950/50 border border-rose-500/35 text-[11px] text-rose-200">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                    <span className="truncate">
+                      Monthly spend ({state.usageSummary?.monthHasEstimated ? 'Est. ' : ''}$
+                      {state.usageSummary?.monthCostUSD.toFixed(2)}) reached your $
+                      {state.usageSummary?.monthlyBudgetUSD?.toFixed(2)} budget alert.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStudioInitialTab('privacy_routing');
+                        setIsStudioOpen(true);
+                      }}
+                      className="underline hover:text-white cursor-pointer"
+                    >
+                      Manage Budget
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedBudgetAlertKey(currentBudgetAlertKey)}
+                      className="text-rose-300/80 hover:text-white cursor-pointer"
+                      title="Dismiss alert for this budget threshold"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStudioInitialTab('privacy_routing');
-                      setIsStudioOpen(true);
-                    }}
-                    className="underline hover:text-white cursor-pointer"
-                  >
-                    Manage Budget
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBudgetAlertDismissed(true)}
-                    className="text-rose-300/80 hover:text-white cursor-pointer"
-                    title="Dismiss alert for this session"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Tucked-away Sample Prompts Popover */}
             {showSamplePromptsMenu && (
@@ -4196,12 +4281,18 @@ export const App: React.FC = () => {
                     </select>
                   </div>
 
-                  {isRunningTurn ? (
+                  {isRunningTurn || Object.values(retryingReviewMsgIds).some(Boolean) ? (
                     <button
                       type="button"
                       disabled={isCancellingTurn}
                       onClick={handleCancelTurn}
-                      title={isCancellingTurn ? 'Stopping...' : 'Stop generating'}
+                      title={
+                        isCancellingTurn
+                          ? 'Stopping...'
+                          : isRunningTurn
+                            ? 'Stop generating'
+                            : 'Stop peer review'
+                      }
                       className="w-7 h-7 rounded-full bg-rose-500/90 hover:bg-rose-400 disabled:opacity-50 text-zinc-950 flex items-center justify-center transition cursor-pointer shrink-0"
                     >
                       <Square className="w-3 h-3 fill-current" />
@@ -5699,6 +5790,7 @@ export const App: React.FC = () => {
                     overridePracticeAreaId: chosen.overridePracticeArea,
                     extraConfidentialEntities: chosen.extraEntities,
                     searchMatterRecord: chosen.searchMatterRecord,
+                    responseStyle: chosen.payload.responseStyle ?? turnResponseStyle,
                   });
                 }}
                 className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs transition"
