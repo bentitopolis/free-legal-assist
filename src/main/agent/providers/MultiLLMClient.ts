@@ -4,18 +4,36 @@ import {
 } from '../../db/database';
 import {
   AdversarialObjection,
+  LLMConversationMessage,
   LLMProviderId,
   Matter,
   MatterDocument,
+  ResponseStylePreset,
+  TaskIntentClass,
+  TokenUsageMetrics,
 } from '../../../shared/types';
-import { CliAgentDriverManager } from './CliAgentDriverManager';
+import {
+  formatConversationHistoryForCli,
+  normalizeConversationAlternation,
+} from '../ConversationHistoryBuilder';
+import {
+  CliAgentDriverManager,
+  isTurnCancelledError,
+  TurnCancelledError,
+} from './CliAgentDriverManager';
+import { buildEstimatedUsage, normalizeProviderUsage } from './ModelPricing';
+
+export { TurnCancelledError, isTurnCancelledError };
 
 export interface LLMCompletionRequest {
   provider: LLMProviderId;
   model: string;
   systemPrompt: string;
   userPrompt: string;
+  conversationHistory?: LLMConversationMessage[];
   temperature?: number;
+  signal?: AbortSignal;
+  onChunk?: (chunk: string) => void;
 }
 
 export interface CriticStructuredVerdict {
@@ -187,8 +205,15 @@ export class MultiLLMClient {
     usedLiveApi: boolean;
     providerUsed: LLMProviderId;
     modelUsed: string;
+    usage?: TokenUsageMetrics;
   }> {
+    if (req.signal?.aborted) {
+      throw new TurnCancelledError();
+    }
     const targetProvider = migrateLegacyDirectProviderId(req.provider);
+    const normalizedHistory = normalizeConversationAlternation(
+      req.conversationHistory || []
+    );
     const baseCli = this.resolveBaseCliDriver(targetProvider);
     if (baseCli) {
       const overrides =
@@ -211,13 +236,18 @@ export class MultiLLMClient {
           this.db.getDecryptedApiKey(req.provider) ||
           this.db.getDecryptedApiKey(baseCli) ||
           undefined;
+        const cliHistoryBlock = formatConversationHistoryForCli(normalizedHistory);
+        const effectiveCliUserPrompt = cliHistoryBlock
+          ? `${cliHistoryBlock}\n\nCURRENT ATTORNEY MESSAGE:\n${req.userPrompt}`
+          : req.userPrompt;
+        let cliUsage: TokenUsageMetrics | undefined;
         try {
           const mcpInjection = this.buildCliMcpInjection(baseCli);
           const cliText = await CliAgentDriverManager.runCliTurn({
             providerId: baseCli,
             model: effectiveCliModel,
             systemPrompt: req.systemPrompt,
-            userPrompt: req.userPrompt,
+            userPrompt: effectiveCliUserPrompt,
             binaryPath: overrides?.binaryPath,
             customArgs: overrides?.customArgs,
             reasoningEffort: overrides?.reasoningEffort || 'medium',
@@ -225,15 +255,32 @@ export class MultiLLMClient {
             homePath: overrides?.homePath,
             shadowHomePath: overrides?.shadowHomePath,
             environmentVars: overrides?.environmentVars,
+            signal: req.signal,
+            onChunk: req.onChunk,
+            onUsage: (u) => {
+              cliUsage = u;
+            },
             mcpInjection,
           });
+          const resolvedUsage =
+            cliUsage ||
+            buildEstimatedUsage({
+              provider: targetProvider,
+              model: effectiveCliModel,
+              inputText: `${req.systemPrompt}\n${effectiveCliUserPrompt}`,
+              outputText: cliText,
+            });
           return {
             text: cliText,
             usedLiveApi: true,
             providerUsed: targetProvider,
             modelUsed: effectiveCliModel,
+            usage: resolvedUsage,
           };
         } catch (err) {
+          if (isTurnCancelledError(err) || req.signal?.aborted) {
+            throw new TurnCancelledError();
+          }
           const errMessage = (err as Error).message || '';
           const canFallbackToStoredKey =
             Boolean(storedCliApiKey && storedCliApiKey.trim().length > 0) &&
@@ -271,17 +318,30 @@ export class MultiLLMClient {
               ? 'gemini'
               : req.provider;
       try {
-        const liveText = await this.callLiveProvider(
-          { ...req, provider: httpTransportProvider, model: effectiveModel },
+        const liveRes = await this.callLiveProvider(
+          {
+            ...req,
+            provider: httpTransportProvider,
+            model: effectiveModel,
+            conversationHistory: normalizedHistory,
+          },
           apiKey.trim()
         );
         return {
-          text: liveText,
+          text: liveRes.text,
           usedLiveApi: true,
           providerUsed: targetProvider,
           modelUsed: effectiveModel,
+          usage: {
+            ...liveRes.usage,
+            provider: targetProvider,
+            model: effectiveModel,
+          },
         };
       } catch (err) {
+        if (isTurnCancelledError(err) || req.signal?.aborted) {
+          throw new TurnCancelledError();
+        }
         throw new Error(
           `[${targetProvider.toUpperCase()} Agent Error (${req.model})]: ${(err as Error).message}`
         );
@@ -293,6 +353,12 @@ export class MultiLLMClient {
       usedLiveApi: false,
       providerUsed: targetProvider,
       modelUsed: `${req.model} (Local Legal Test Harness)`,
+      usage: buildEstimatedUsage({
+        provider: 'legal-simulator',
+        model: req.model,
+        inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+        outputText: '',
+      }),
     };
   }
 
@@ -349,18 +415,101 @@ export class MultiLLMClient {
     return Array.from(new Set(fallbacks));
   }
 
+  private async readSseStream(
+    response: Response,
+    onData: (dataStr: string) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (!response.body) return;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          throw new TurnCancelledError();
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = events.pop() ?? '';
+        for (const evt of events) {
+          for (const line of evt.split(/\r?\n/)) {
+            if (line.startsWith('data:')) {
+              const payload = line.slice(5).trim();
+              if (payload && payload !== '[DONE]') {
+                onData(payload);
+              }
+            }
+          }
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split(/\r?\n/)) {
+          if (line.startsWith('data:')) {
+            const payload = line.slice(5).trim();
+            if (payload && payload !== '[DONE]') {
+              onData(payload);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (isTurnCancelledError(err) || signal?.aborted) {
+        throw new TurnCancelledError();
+      }
+      throw err;
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   private async callLiveProvider(
     req: LLMCompletionRequest,
     apiKey: string
-  ): Promise<string> {
+  ): Promise<{ text: string; usage: TokenUsageMetrics }> {
+    const history = req.conversationHistory || [];
+    const wantStream = Boolean(req.onChunk);
+
+    const addUsage = (a: TokenUsageMetrics | null, b: TokenUsageMetrics): TokenUsageMetrics => {
+      if (!a) return b;
+      return {
+        inputTokens: a.inputTokens + b.inputTokens,
+        outputTokens: a.outputTokens + b.outputTokens,
+        cachedTokens: a.cachedTokens + b.cachedTokens,
+        totalTokens: a.totalTokens + b.totalTokens,
+        estimatedCostUSD: Number((a.estimatedCostUSD + b.estimatedCostUSD).toFixed(6)),
+        isEstimated: a.isEstimated || b.isEstimated,
+        provider: b.provider,
+        model: b.model,
+        callCount: (a.callCount || 1) + (b.callCount || 1),
+      };
+    };
+
     if (req.provider === 'anthropic') {
       const candidateModels = MultiLLMClient.getAnthropicCandidateModels(req.model);
       let lastStatus = 0;
       let lastErrBody = '';
+      const baseMessages = [
+        ...history,
+        { role: 'user' as const, content: req.userPrompt },
+      ];
 
       for (const candidateModel of candidateModels) {
         const tokenBudgetsToTry = [16384, 8192, 4096];
         for (const maxTokens of tokenBudgetsToTry) {
+          if (req.signal?.aborted) throw new TurnCancelledError();
           const response = await fetch('https://api.anthropic.com/v1/messages', {
             method: 'POST',
             headers: {
@@ -372,14 +521,15 @@ export class MultiLLMClient {
               model: candidateModel,
               max_tokens: maxTokens,
               system: req.systemPrompt,
-              messages: [{ role: 'user', content: req.userPrompt }],
+              messages: baseMessages,
+              ...(wantStream ? { stream: true } : {}),
             }),
+            signal: req.signal,
           });
 
           if (!response.ok) {
             lastStatus = response.status;
             lastErrBody = await response.text();
-            // If max_tokens is too large for this specific model, retry with smaller budget
             if (
               response.status === 400 &&
               /max_tokens/i.test(lastErrBody) &&
@@ -387,31 +537,112 @@ export class MultiLLMClient {
             ) {
               continue;
             }
-            // If model slug was not found (404), break inner loop and try next candidate model
             if (response.status === 404) {
               break;
             }
             throw new Error(`HTTP ${response.status}: ${lastErrBody.slice(0, 240)}`);
           }
 
-          const data = (await response.json()) as {
-            stop_reason?: string;
-            content?: Array<{ type: string; text?: string }>;
-          };
-          let accumulatedText =
-            data.content
-              ?.filter((c) => c.type === 'text' && typeof c.text === 'string')
-              .map((c) => c.text!)
-              .join('\n') || '';
+          const contentType = response.headers?.get('content-type') || '';
+          let accumulatedText = '';
+          let currentStopReason: string | undefined;
+          let totalUsage: TokenUsageMetrics | null = null;
 
-          let currentStopReason = data.stop_reason;
+          if (wantStream && contentType.includes('text/event-stream')) {
+            let rawIn = 0;
+            let rawOut = 0;
+            let cacheRead = 0;
+            let cacheCreate = 0;
+            let sawUsage = false;
+            await this.readSseStream(
+              response,
+              (dataStr) => {
+                try {
+                  const evt = JSON.parse(dataStr) as any;
+                  if (evt.type === 'message_start' && evt.message?.usage) {
+                    sawUsage = true;
+                    rawIn += Number(evt.message.usage.input_tokens || 0);
+                    cacheRead += Number(evt.message.usage.cache_read_input_tokens || 0);
+                    cacheCreate += Number(evt.message.usage.cache_creation_input_tokens || 0);
+                    rawOut += Number(evt.message.usage.output_tokens || 0);
+                  } else if (
+                    evt.type === 'content_block_delta' &&
+                    typeof evt.delta?.text === 'string'
+                  ) {
+                    accumulatedText += evt.delta.text;
+                    req.onChunk?.(evt.delta.text);
+                  } else if (evt.type === 'message_delta') {
+                    if (evt.delta?.stop_reason) currentStopReason = evt.delta.stop_reason;
+                    if (evt.usage) {
+                      sawUsage = true;
+                      rawOut = Math.max(rawOut, Number(evt.usage.output_tokens || 0));
+                    }
+                  }
+                } catch {
+                  // ignore malformed SSE chunk
+                }
+              },
+              req.signal
+            );
+            totalUsage = sawUsage
+              ? normalizeProviderUsage({
+                  provider: 'anthropic',
+                  model: candidateModel,
+                  convention: 'anthropic',
+                  rawInputTokens: rawIn,
+                  rawOutputTokens: rawOut,
+                  cacheReadTokens: cacheRead,
+                  cacheCreationTokens: cacheCreate,
+                })
+              : buildEstimatedUsage({
+                  provider: 'anthropic',
+                  model: candidateModel,
+                  inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+                  outputText: accumulatedText,
+                });
+          } else {
+            const data = (await response.json()) as {
+              stop_reason?: string;
+              content?: Array<{ type: string; text?: string }>;
+              usage?: {
+                input_tokens?: number;
+                output_tokens?: number;
+                cache_read_input_tokens?: number;
+                cache_creation_input_tokens?: number;
+              };
+            };
+            accumulatedText =
+              data.content
+                ?.filter((c) => c.type === 'text' && typeof c.text === 'string')
+                .map((c) => c.text!)
+                .join('\n') || '';
+            if (accumulatedText) req.onChunk?.(accumulatedText);
+            currentStopReason = data.stop_reason;
+            totalUsage = data.usage
+              ? normalizeProviderUsage({
+                  provider: 'anthropic',
+                  model: candidateModel,
+                  convention: 'anthropic',
+                  rawInputTokens: data.usage.input_tokens,
+                  rawOutputTokens: data.usage.output_tokens,
+                  cacheReadTokens: data.usage.cache_read_input_tokens,
+                  cacheCreationTokens: data.usage.cache_creation_input_tokens,
+                })
+              : buildEstimatedUsage({
+                  provider: 'anthropic',
+                  model: candidateModel,
+                  inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+                  outputText: accumulatedText,
+                });
+          }
+
           let continuationRound = 0;
-
           while (
             currentStopReason === 'max_tokens' &&
             accumulatedText.trim().length > 0 &&
             continuationRound < 2
           ) {
+            if (req.signal?.aborted) throw new TurnCancelledError();
             continuationRound++;
             try {
               const contRes = await fetch('https://api.anthropic.com/v1/messages', {
@@ -426,30 +657,119 @@ export class MultiLLMClient {
                   max_tokens: maxTokens,
                   system: req.systemPrompt,
                   messages: [
-                    { role: 'user', content: req.userPrompt },
+                    ...baseMessages,
                     { role: 'assistant', content: accumulatedText.trimEnd() },
                   ],
+                  ...(wantStream ? { stream: true } : {}),
                 }),
+                signal: req.signal,
               });
               if (!contRes.ok) break;
-              const contData = (await contRes.json()) as {
-                stop_reason?: string;
-                content?: Array<{ type: string; text?: string }>;
-              };
-              const nextChunk =
-                contData.content
-                  ?.filter((c) => c.type === 'text' && typeof c.text === 'string')
-                  .map((c) => c.text!)
-                  .join('\n') || '';
+              const contType = contRes.headers?.get('content-type') || '';
+              let nextChunk = '';
+              if (wantStream && contType.includes('text/event-stream')) {
+                let cIn = 0;
+                let cOut = 0;
+                let cRead = 0;
+                let cCreate = 0;
+                let cSaw = false;
+                await this.readSseStream(
+                  contRes,
+                  (dataStr) => {
+                    try {
+                      const evt = JSON.parse(dataStr) as any;
+                      if (evt.type === 'message_start' && evt.message?.usage) {
+                        cSaw = true;
+                        cIn += Number(evt.message.usage.input_tokens || 0);
+                        cRead += Number(evt.message.usage.cache_read_input_tokens || 0);
+                        cCreate += Number(evt.message.usage.cache_creation_input_tokens || 0);
+                      } else if (
+                        evt.type === 'content_block_delta' &&
+                        typeof evt.delta?.text === 'string'
+                      ) {
+                        nextChunk += evt.delta.text;
+                        req.onChunk?.(evt.delta.text);
+                      } else if (evt.type === 'message_delta') {
+                        if (evt.delta?.stop_reason) currentStopReason = evt.delta.stop_reason;
+                        if (evt.usage) {
+                          cSaw = true;
+                          cOut = Math.max(cOut, Number(evt.usage.output_tokens || 0));
+                        }
+                      }
+                    } catch {
+                      // ignore
+                    }
+                  },
+                  req.signal
+                );
+                if (cSaw) {
+                  totalUsage = addUsage(
+                    totalUsage,
+                    normalizeProviderUsage({
+                      provider: 'anthropic',
+                      model: candidateModel,
+                      convention: 'anthropic',
+                      rawInputTokens: cIn,
+                      rawOutputTokens: cOut,
+                      cacheReadTokens: cRead,
+                      cacheCreationTokens: cCreate,
+                    })
+                  );
+                }
+              } else {
+                const contData = (await contRes.json()) as {
+                  stop_reason?: string;
+                  content?: Array<{ type: string; text?: string }>;
+                  usage?: {
+                    input_tokens?: number;
+                    output_tokens?: number;
+                    cache_read_input_tokens?: number;
+                    cache_creation_input_tokens?: number;
+                  };
+                };
+                nextChunk =
+                  contData.content
+                    ?.filter((c) => c.type === 'text' && typeof c.text === 'string')
+                    .map((c) => c.text!)
+                    .join('\n') || '';
+                if (nextChunk) req.onChunk?.(nextChunk);
+                currentStopReason = contData.stop_reason;
+                if (contData.usage) {
+                  totalUsage = addUsage(
+                    totalUsage,
+                    normalizeProviderUsage({
+                      provider: 'anthropic',
+                      model: candidateModel,
+                      convention: 'anthropic',
+                      rawInputTokens: contData.usage.input_tokens,
+                      rawOutputTokens: contData.usage.output_tokens,
+                      cacheReadTokens: contData.usage.cache_read_input_tokens,
+                      cacheCreationTokens: contData.usage.cache_creation_input_tokens,
+                    })
+                  );
+                }
+              }
               if (!nextChunk.trim()) break;
               accumulatedText = `${accumulatedText.trimEnd()}${nextChunk}`;
-              currentStopReason = contData.stop_reason;
-            } catch {
+            } catch (contErr) {
+              if (isTurnCancelledError(contErr) || req.signal?.aborted) {
+                throw new TurnCancelledError();
+              }
               break;
             }
           }
 
-          return accumulatedText;
+          return {
+            text: accumulatedText,
+            usage:
+              totalUsage ||
+              buildEstimatedUsage({
+                provider: 'anthropic',
+                model: candidateModel,
+                inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+                outputText: accumulatedText,
+              }),
+          };
         }
       }
 
@@ -464,36 +784,110 @@ export class MultiLLMClient {
           ? (cfg?.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/$/, '')
           : 'https://api.openai.com/v1';
 
-      const response = await fetch(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: req.model,
-          messages: [
-            { role: 'system', content: req.systemPrompt },
-            { role: 'user', content: req.userPrompt },
-          ],
-        }),
-      });
+      const openaiMessages = [
+        { role: 'system' as const, content: req.systemPrompt },
+        ...history,
+        { role: 'user' as const, content: req.userPrompt },
+      ];
 
+      const doFetch = async (includeStreamOptions: boolean) =>
+        fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: req.model,
+            messages: openaiMessages,
+            ...(wantStream
+              ? {
+                  stream: true,
+                  ...(includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
+                }
+              : {}),
+          }),
+          signal: req.signal,
+        });
+
+      let response = await doFetch(true);
       if (!response.ok) {
         const errBody = await response.text();
-        throw new Error(`HTTP ${response.status}: ${errBody.slice(0, 240)}`);
+        if (wantStream && response.status === 400 && /stream_options/i.test(errBody)) {
+          response = await doFetch(false);
+          if (!response.ok) {
+            const retryErr = await response.text();
+            throw new Error(`HTTP ${response.status}: ${retryErr.slice(0, 240)}`);
+          }
+        } else {
+          throw new Error(`HTTP ${response.status}: ${errBody.slice(0, 240)}`);
+        }
       }
-      const data = (await response.json()) as {
-        choices?: Array<{
-          finish_reason?: string;
-          message?: { content?: string };
-        }>;
-      };
-      let accumulatedText = data.choices?.[0]?.message?.content || '';
-      if (
-        data.choices?.[0]?.finish_reason === 'length' &&
-        accumulatedText.trim().length > 0
-      ) {
+
+      const contentType = response.headers?.get('content-type') || '';
+      let accumulatedText = '';
+      let finishReason: string | undefined;
+      let totalUsage: TokenUsageMetrics | null = null;
+
+      if (wantStream && contentType.includes('text/event-stream')) {
+        await this.readSseStream(
+          response,
+          (dataStr) => {
+            try {
+              const evt = JSON.parse(dataStr) as any;
+              const delta = evt.choices?.[0]?.delta?.content;
+              if (typeof delta === 'string' && delta.length > 0) {
+                accumulatedText += delta;
+                req.onChunk?.(delta);
+              }
+              if (evt.choices?.[0]?.finish_reason) {
+                finishReason = evt.choices[0].finish_reason;
+              }
+              if (evt.usage) {
+                totalUsage = normalizeProviderUsage({
+                  provider: req.provider,
+                  model: req.model,
+                  convention: 'openai',
+                  rawInputTokens: evt.usage.prompt_tokens,
+                  rawOutputTokens: evt.usage.completion_tokens,
+                  cacheReadTokens: evt.usage.prompt_tokens_details?.cached_tokens,
+                });
+              }
+            } catch {
+              // ignore
+            }
+          },
+          req.signal
+        );
+      } else {
+        const data = (await response.json()) as {
+          choices?: Array<{
+            finish_reason?: string;
+            message?: { content?: string };
+          }>;
+          usage?: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number };
+          };
+        };
+        accumulatedText = data.choices?.[0]?.message?.content || '';
+        if (accumulatedText) req.onChunk?.(accumulatedText);
+        finishReason = data.choices?.[0]?.finish_reason;
+        if (data.usage) {
+          totalUsage = normalizeProviderUsage({
+            provider: req.provider,
+            model: req.model,
+            convention: 'openai',
+            rawInputTokens: data.usage.prompt_tokens,
+            rawOutputTokens: data.usage.completion_tokens,
+            cacheReadTokens: data.usage.prompt_tokens_details?.cached_tokens,
+          });
+        }
+      }
+
+      if (finishReason === 'length' && accumulatedText.trim().length > 0) {
+        if (req.signal?.aborted) throw new TurnCancelledError();
         try {
           const contRes = await fetch(`${baseUrl}/chat/completions`, {
             method: 'POST',
@@ -504,8 +898,7 @@ export class MultiLLMClient {
             body: JSON.stringify({
               model: req.model,
               messages: [
-                { role: 'system', content: req.systemPrompt },
-                { role: 'user', content: req.userPrompt },
+                ...openaiMessages,
                 { role: 'assistant', content: accumulatedText },
                 {
                   role: 'user',
@@ -514,65 +907,228 @@ export class MultiLLMClient {
                 },
               ],
             }),
+            signal: req.signal,
           });
           if (contRes.ok) {
             const contData = (await contRes.json()) as {
               choices?: Array<{ message?: { content?: string } }>;
+              usage?: {
+                prompt_tokens?: number;
+                completion_tokens?: number;
+                prompt_tokens_details?: { cached_tokens?: number };
+              };
             };
             const contChunk = contData.choices?.[0]?.message?.content || '';
             if (contChunk.trim()) {
               accumulatedText = `${accumulatedText}\n${contChunk}`;
+              req.onChunk?.(`\n${contChunk}`);
+            }
+            if (contData.usage) {
+              totalUsage = addUsage(
+                totalUsage,
+                normalizeProviderUsage({
+                  provider: req.provider,
+                  model: req.model,
+                  convention: 'openai',
+                  rawInputTokens: contData.usage.prompt_tokens,
+                  rawOutputTokens: contData.usage.completion_tokens,
+                  cacheReadTokens: contData.usage.prompt_tokens_details?.cached_tokens,
+                })
+              );
             }
           }
-        } catch {
-          // Return initial chunk if continuation fails
+        } catch (contErr) {
+          if (isTurnCancelledError(contErr) || req.signal?.aborted) {
+            throw new TurnCancelledError();
+          }
         }
       }
-      return accumulatedText;
+
+      return {
+        text: accumulatedText,
+        usage:
+          totalUsage ||
+          buildEstimatedUsage({
+            provider: req.provider,
+            model: req.model,
+            inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+            outputText: accumulatedText,
+          }),
+      };
     }
 
     if (req.provider === 'gemini') {
+      const action = wantStream ? 'streamGenerateContent?alt=sse&' : 'generateContent?';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         req.model
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      )}:${action}key=${encodeURIComponent(apiKey)}`;
+
+      const geminiContents = [
+        ...history.map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }],
+        })),
+        { role: 'user', parts: [{ text: req.userPrompt }] },
+      ];
 
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: req.systemPrompt }] },
-          contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
+          contents: geminiContents,
           generationConfig: { maxOutputTokens: 16384 },
         }),
+        signal: req.signal,
       });
 
       if (!response.ok) {
         const errBody = await response.text();
         throw new Error(`HTTP ${response.status}: ${errBody.slice(0, 240)}`);
       }
-      const data = (await response.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+
+      const contentType = response.headers?.get('content-type') || '';
+      let accumulatedText = '';
+      let latestUsage: TokenUsageMetrics | null = null;
+
+      if (wantStream && contentType.includes('text/event-stream')) {
+        await this.readSseStream(
+          response,
+          (dataStr) => {
+            try {
+              const evt = JSON.parse(dataStr) as any;
+              const chunkText =
+                evt.candidates?.[0]?.content?.parts
+                  ?.map((p: any) => p.text || '')
+                  .join('') || '';
+              if (chunkText) {
+                accumulatedText += chunkText;
+                req.onChunk?.(chunkText);
+              }
+              if (evt.usageMetadata) {
+                latestUsage = normalizeProviderUsage({
+                  provider: 'gemini',
+                  model: req.model,
+                  convention: 'gemini',
+                  rawInputTokens: evt.usageMetadata.promptTokenCount,
+                  rawOutputTokens: evt.usageMetadata.candidatesTokenCount,
+                  cacheReadTokens: evt.usageMetadata.cachedContentTokenCount,
+                });
+              }
+            } catch {
+              // ignore
+            }
+          },
+          req.signal
+        );
+      } else {
+        const data = (await response.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            cachedContentTokenCount?: number;
+          };
+        };
+        accumulatedText =
+          data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('\n') || '';
+        if (accumulatedText) req.onChunk?.(accumulatedText);
+        if (data.usageMetadata) {
+          latestUsage = normalizeProviderUsage({
+            provider: 'gemini',
+            model: req.model,
+            convention: 'gemini',
+            rawInputTokens: data.usageMetadata.promptTokenCount,
+            rawOutputTokens: data.usageMetadata.candidatesTokenCount,
+            cacheReadTokens: data.usageMetadata.cachedContentTokenCount,
+          });
+        }
+      }
+
+      return {
+        text: accumulatedText,
+        usage:
+          latestUsage ||
+          buildEstimatedUsage({
+            provider: 'gemini',
+            model: req.model,
+            inputText: `${req.systemPrompt}\n${req.userPrompt}`,
+            outputText: accumulatedText,
+          }),
       };
-      return (
-        data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('\n') || ''
-      );
     }
 
     throw new Error(`Unsupported provider: ${req.provider}`);
   }
 
+  /**
+   * 3-way intent classifier separating fast single-pass lookups/extractions and summaries
+   * from formal legal drafting and iterative draft revisions.
+   */
+  static classifyTaskIntent(
+    prompt: string,
+    options?: { hasPriorWorkProduct?: boolean }
+  ): TaskIntentClass {
+    const raw = (prompt || '').trim();
+    const p = raw.toLowerCase();
+    if (!p) return 'formal_draft';
+
+    // 1. Explicit formal drafting / adversarial review / pleading-revision directives always stay formal_draft
+    const explicitDraftOrReview =
+      /\b(draft|write|prepare|compose|redline|revise|rewrite|file a|argue|challenge|cross[- ]?examine|impeach|build an? impeachment|synthesize|finalize|run a? (?:comprehensive )?peer review|stress[- ]?test|audit citations)\b/i.test(
+        p
+      );
+    if (explicitDraftOrReview) {
+      return 'formal_draft';
+    }
+
+    // 2. Follow-up drafting edits targeting sections, counts, paragraphs, or prior work product
+    const hasEditVerb =
+      /\b(tighten|shorten|expand|condense|trim|reword|strengthen|polish|incorporate|remove|delete|replace|fix|update|edit|cut|add)\b/i.test(
+        p
+      );
+    const targetsDraftStructure =
+      /\b(section\s+[ivx0-9]+|count\s+[ivx0-9]+|paragraph\s+\d+|¶\s*\d+|caption|prayer for relief|the\s+(?:first|second|third|last)\s+(?:count|section|paragraph|claim|argument)|that\s+(?:draft|section|count|paragraph))\b/i.test(
+        p
+      );
+    if (hasEditVerb && (targetsDraftStructure || options?.hasPriorWorkProduct)) {
+      return 'formal_draft';
+    }
+
+    // 3. Targeted lookup / extraction imperatives
+    const isLookupExtract =
+      /^(?:please\s+)?(?:find|list|extract|locate|pull|identify|enumerate|quote|pinpoint|search\s+for|look\s+up|show\s+(?:me\s+)?all|give\s+(?:me\s+)?all|count\s+all|what\s+dates|which\s+exhibits|where\s+does|where\s+in)\b/i.test(
+        p
+      ) ||
+      /\b(?:list all references|find all dates|find all mentions|find every occurrence|extract all|pull all quotes|list every)\b/i.test(
+        p
+      );
+    if (isLookupExtract) {
+      return 'lookup_extract';
+    }
+
+    // 4. Summary / informational / Q&A inquiries
+    const isReadOnlyPrefix =
+      /^(?:please\s+)?(?:what|who|where|when|why|how|which|can you|could you|explain|summarize|summary|overview|tl;?dr|compare|tell me|give me|show me|status|update|is there|are we|do we|have we)\b/i.test(
+        p
+      );
+    const isSummaryRequest =
+      /\b(?:summarize|summary|tl;?dr|in\s+\d+\s+bullets?|bullet\s+points?|key\s+takeaways|brief\s+overview)\b/i.test(
+        p
+      );
+    const namesFormalPleading =
+      /\b(motion to suppress|motion to dismiss|complaint|petition|memorandum|demand letter|brief|impeachment matrix|counterclaim|answer)\b/i.test(
+        p
+      );
+    if ((p.endsWith('?') || isReadOnlyPrefix || isSummaryRequest) && (isReadOnlyPrefix || isSummaryRequest || !namesFormalPleading)) {
+      return 'summarize_advisory';
+    }
+
+    return 'formal_draft';
+  }
+
   static isInformationalInquiry(prompt: string): boolean {
-    const p = prompt.trim().toLowerCase();
-    const isQuestion =
-      p.endsWith('?') ||
-      /^(what|who|where|when|why|how|which|can you|could you|explain|summarize|tell me|give me|show me|status|update|is there|are we|do we|have we)\b/i.test(
-        p
-      );
-    const isDraftRequest =
-      /\b(draft|write a motion|write the motion|prepare a motion|prepare the brief|compose a motion|file a|motion to suppress|motion to dismiss|complaint|petition|memorandum|demand letter)\b/i.test(
-        p
-      );
-    return isQuestion && !isDraftRequest;
+    return MultiLLMClient.classifyTaskIntent(prompt) !== 'formal_draft';
   }
 
   /**
@@ -864,12 +1420,23 @@ export class MultiLLMClient {
     docs: MatterDocument[];
     isRevisionPass: boolean;
     objectionsToCure?: AdversarialObjection[];
+    responseStyle?: ResponseStylePreset;
+    taskIntent?: TaskIntentClass;
+    conversationHistory?: LLMConversationMessage[];
   }): {
     draftText: string;
     proposedRedlineContent?: string;
     proposedRedlineRationale?: string;
   } {
-    const { userPrompt, matter, docs, isRevisionPass, objectionsToCure } = params;
+    const {
+      userPrompt,
+      matter,
+      docs,
+      isRevisionPass,
+      objectionsToCure,
+      responseStyle = 'standard',
+      taskIntent,
+    } = params;
     const isVermontSampleCase =
       matter.id === 'matter-vt-state-v-thorne' ||
       matter.id === 'matter-1794160132556' ||
@@ -878,8 +1445,52 @@ export class MultiLLMClient {
       matter.id === 'matter-apex-meridian' ||
       docs.some((d) => d.batesRange.includes('APEX-'));
 
-    // Handle conversational, orientation, or status questions gracefully without forcing a 5-page formal motion
-    if (!isRevisionPass && MultiLLMClient.isInformationalInquiry(userPrompt)) {
+    const effectiveIntent =
+      taskIntent ?? MultiLLMClient.classifyTaskIntent(userPrompt);
+
+    // Handle lookup/extract, summarize/advisory, or concise queries without forcing a 5-page formal motion
+    if (!isRevisionPass && effectiveIntent !== 'formal_draft') {
+      if (effectiveIntent === 'lookup_extract') {
+        const terms = userPrompt
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 4 && !/^(find|list|extract|locate|from|with|that|this|references|mentions|dates|exhibit|exhibits|about|every|where|which)$/.test(w));
+        const bullets: string[] = [];
+        for (const doc of docs) {
+          for (const line of (doc.content || '').split(/\r?\n/)) {
+            const clean = line.trim();
+            if (!clean) continue;
+            const lower = clean.toLowerCase();
+            if (terms.length === 0 || terms.some((t) => lower.includes(t))) {
+              bullets.push(`- **${doc.title}** \`[${doc.batesRange}]\`: ${clean.slice(0, 180)}`);
+              if (bullets.length >= (responseStyle === 'concise' ? 5 : 10)) break;
+            }
+          }
+          if (bullets.length >= (responseStyle === 'concise' ? 5 : 10)) break;
+        }
+        return {
+          draftText: [
+            `### Record Lookup — ${matter.name}`,
+            bullets.length > 0
+              ? bullets.join('\n')
+              : `- No direct matches located in the ${docs.length} indexed document(s) for *"${userPrompt}"*.`,
+          ].join('\n\n'),
+        };
+      }
+      if (responseStyle === 'concise') {
+        const customDocs = docs.filter((d) => d.batesRange !== 'WP-0001');
+        const sourceDocs = customDocs.length > 0 ? customDocs : docs;
+        return {
+          draftText: [
+            `### Concise Summary — ${matter.name}`,
+            `- **Posture**: ${matter.jurisdiction} (${matter.matterNumber})`,
+            ...sourceDocs
+              .slice(0, 4)
+              .map((d) => `- **${d.title}** \`[${d.batesRange}]\`: ${d.summary}`),
+          ].join('\n'),
+        };
+      }
       if (isVermontSampleCase) {
         return {
           draftText: `### Casework Status & Motion Overview (${matter.name})

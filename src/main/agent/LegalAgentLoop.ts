@@ -2,6 +2,7 @@ import {
   AdversarialReviewMode,
   AdversarialReviewRecord,
   AgentProgressEvent,
+  AgentStreamChunkEvent,
   CitationAuditEntry,
   LegalMessage,
   LLMProviderId,
@@ -10,7 +11,9 @@ import {
   MatterDocument,
   PracticeAreaId,
   PreDispatchReviewPayload,
+  ResponseStylePreset,
   ToolCallRecord,
+  UsageCallBreakdown,
 } from '../../shared/types';
 import { LegalDatabase } from '../db/database';
 import { CitationVerifier } from '../tools/CitationVerifier';
@@ -24,9 +27,22 @@ import {
 } from '../tools/CorpusSearchIndex';
 import { LegalToolExecutor } from '../tools/LegalToolExecutor';
 import { AdversarialCoordinator } from './AdversarialCoordinator';
+import {
+  buildScopedConversationHistory,
+  isReferentialFollowUpPrompt,
+} from './ConversationHistoryBuilder';
 import { PromptAssembler } from './PromptAssembler';
 import { LocalPrivacyModelRouter } from './router/LocalPrivacyModelRouter';
-import { MultiLLMClient } from './providers/MultiLLMClient';
+import { StreamingPiiRehydrator } from './router/PiiScrubberVault';
+import {
+  isTurnCancelledError,
+  MultiLLMClient,
+  TurnCancelledError,
+} from './providers/MultiLLMClient';
+import {
+  aggregateUsageCalls,
+  buildEstimatedUsage,
+} from './providers/ModelPricing';
 
 export class LegalAgentLoop {
   private llmClient: MultiLLMClient;
@@ -418,6 +434,7 @@ export class LegalAgentLoop {
     issueId?: string;
     userPrompt: string;
     searchMatterRecord?: boolean;
+    responseStyle?: ResponseStylePreset;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
@@ -429,6 +446,7 @@ export class LegalAgentLoop {
       issueId,
       userPrompt,
       searchMatterRecord,
+      responseStyle,
       overrideReviewMode,
       overridePracticeAreaId,
       overridePrimaryProvider,
@@ -445,6 +463,25 @@ export class LegalAgentLoop {
     const effectiveIssueId = activeIssue ? activeIssue.id : undefined;
     const promptSettings = this.db.getSystemPromptSettings();
     const privacySettings = this.db.getPrivacyRoutingSettings();
+    const corpusTokenBudget = clampCorpusTokenBudget(privacySettings.corpusTokenBudget);
+    const historyBudget = Math.min(
+      12000,
+      Math.max(4000, Math.floor(corpusTokenBudget * 0.35))
+    );
+    const workstreamMessages = this.db.listWorkstreamMessages(matterId, effectiveIssueId);
+    const history = buildScopedConversationHistory(workstreamMessages, {
+      maxTokens: historyBudget,
+    });
+    const effectiveStyle: ResponseStylePreset =
+      responseStyle || privacySettings.defaultResponseStyle || 'standard';
+    const isExhaustiveHint =
+      Boolean(searchMatterRecord) || isExhaustiveRecordSearchPrompt(userPrompt);
+    const taskIntent = isExhaustiveHint
+      ? 'lookup_extract'
+      : MultiLLMClient.classifyTaskIntent(userPrompt, {
+          hasPriorWorkProduct: history.hasPriorWorkProduct,
+        });
+
     const advConfig = {
       ...this.db.getAdversarialConfig(),
       ...(overrideReviewMode ? { mode: overrideReviewMode } : {}),
@@ -457,7 +494,8 @@ export class LegalAgentLoop {
     const assembled = PromptAssembler.assembleForMatter(
       promptSettings,
       matter,
-      overridePracticeAreaId || activeIssue?.practiceArea
+      overridePracticeAreaId || activeIssue?.practiceArea,
+      { responseStyle: effectiveStyle, taskIntent }
     );
     const issueScopeHeader = activeIssue
       ? `\n\nFOCUSED CASE ISSUE: ${activeIssue.title}${
@@ -467,6 +505,10 @@ export class LegalAgentLoop {
     assembled.primarySystemPrompt = `${assembled.primarySystemPrompt}${issueScopeHeader}`;
 
     const docs = this.db.listDocuments(matterId);
+    const retrievalPrompt =
+      isReferentialFollowUpPrompt(userPrompt) && history.lastUserPrompt
+        ? `${userPrompt} ${history.lastUserPrompt.slice(0, 200)}`
+        : userPrompt;
     const {
       toolContextStr,
       manifestText,
@@ -475,7 +517,7 @@ export class LegalAgentLoop {
     } = await this.retrieveTurnContext({
       matter,
       docs,
-      userPrompt,
+      userPrompt: retrievalPrompt,
       primaryModel: advConfig.primaryModel,
       searchMatterRecord,
     });
@@ -496,14 +538,23 @@ export class LegalAgentLoop {
       matter,
       userPrompt,
       corpusExcerpts: preDispatchCorpus,
+      conversationHistory: history.messages,
+      taskIntent,
+      responseStyle: effectiveStyle,
+      hasPriorWorkProduct: history.hasPriorWorkProduct,
       systemPrompts: assembled,
       documentFilenames: docs.map((d) => d.fileName),
       extraConfidentialEntities,
-      turnNumber: this.db.listMessages(matterId).length + 1,
+      turnNumber: workstreamMessages.length + 1,
       overrideProvider: advConfig.primaryProvider,
       overrideModel: advConfig.primaryModel,
       persistLog: false,
     });
+
+    const scrubbedHistoryPreview = routingResult.scrubbedHistory
+      .map((m) => `${m.role.toUpperCase()}: ${m.content}`)
+      .join('\n\n')
+      .slice(0, 4000);
 
     return {
       matterId,
@@ -518,6 +569,10 @@ export class LegalAgentLoop {
         routingResult.scrubbedSystemPrompts?.opposingCounselSystemPrompt || '',
       scrubbedCorpusPreview: routingResult.scrubbedCorpus.slice(0, 50000),
       scrubbedCorpusTotalChars: routingResult.scrubbedCorpus.length,
+      scrubbedHistoryCount: history.includedMessageCount + (history.summarizedEarlierCount > 0 ? 1 : 0),
+      scrubbedHistoryPreview: scrubbedHistoryPreview || undefined,
+      taskIntent,
+      responseStyle: effectiveStyle,
       selectedTier: routingResult.selectedTier,
       selectedProvider: routingResult.selectedProvider || advConfig.primaryProvider,
       selectedModel: routingResult.selectedModel,
@@ -528,36 +583,52 @@ export class LegalAgentLoop {
   }
 
   async runTurn(params: {
+    turnId?: string;
     matterId: string;
     issueId?: string;
     userPrompt: string;
     searchMatterRecord?: boolean;
+    responseStyle?: ResponseStylePreset;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
     overridePrimaryModel?: string;
     extraConfidentialEntities?: MatterConfidentialEntity[];
+    signal?: AbortSignal;
     onProgress?: (event: AgentProgressEvent) => void;
+    onStreamChunk?: (event: AgentStreamChunkEvent) => void;
   }): Promise<{
     userMessage: LegalMessage;
     assistantMessage: LegalMessage;
+    cancelled?: boolean;
+    hadPartialOutput?: boolean;
   }> {
     const {
+      turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       matterId,
       issueId,
       userPrompt,
       searchMatterRecord,
+      responseStyle,
       overrideReviewMode,
       overridePracticeAreaId,
       overridePrimaryProvider,
       overridePrimaryModel,
       extraConfidentialEntities,
+      signal,
       onProgress,
+      onStreamChunk,
     } = params;
     const turnStartTime = Date.now();
 
     const emit = (event: Omit<AgentProgressEvent, 'matterId'>) => {
       onProgress?.({ matterId, ...event });
+    };
+
+    const throwIfAborted = () => {
+      if (signal?.aborted) {
+        throw new TurnCancelledError();
+      }
     };
 
     const matter = this.db.getMatter(matterId);
@@ -579,6 +650,34 @@ export class LegalAgentLoop {
       adversarialReviews: [],
       createdAt: new Date().toISOString(),
     };
+    let userMessagePersisted = false;
+
+    const privacySettings = this.db.getPrivacyRoutingSettings();
+    const effectiveStyle: ResponseStylePreset =
+      responseStyle || privacySettings.defaultResponseStyle || 'standard';
+    const configuredCorpusBudget = clampCorpusTokenBudget(
+      privacySettings.corpusTokenBudget
+    );
+    const historyBudget = Math.min(
+      12000,
+      Math.max(4000, Math.floor(configuredCorpusBudget * 0.35))
+    );
+    const workstreamMessages = this.db.listWorkstreamMessages(
+      matterId,
+      effectiveIssueId
+    );
+    const history = buildScopedConversationHistory(workstreamMessages, {
+      maxTokens: historyBudget,
+    });
+
+    const isExhaustiveHint =
+      Boolean(searchMatterRecord) || isExhaustiveRecordSearchPrompt(userPrompt);
+    const taskIntent = isExhaustiveHint
+      ? 'lookup_extract'
+      : MultiLLMClient.classifyTaskIntent(userPrompt, {
+          hasPriorWorkProduct: history.hasPriorWorkProduct,
+        });
+    const isFastSinglePass = taskIntent !== 'formal_draft';
 
     // 2. Assemble Prompt for Matter & Practice Area
     const promptSettings = this.db.getSystemPromptSettings();
@@ -594,7 +693,8 @@ export class LegalAgentLoop {
     const assembled = PromptAssembler.assembleForMatter(
       promptSettings,
       matter,
-      overridePracticeAreaId || activeIssue?.practiceArea
+      overridePracticeAreaId || activeIssue?.practiceArea,
+      { responseStyle: effectiveStyle, taskIntent }
     );
 
     const issueScopeHeader = activeIssue
@@ -604,635 +704,917 @@ export class LegalAgentLoop {
       : '';
     assembled.primarySystemPrompt = `${assembled.primarySystemPrompt}${issueScopeHeader}`;
 
-    emit({
-      phase: 'assembling_prompt',
-      statusText: `Assembling ${assembled.profileName} System Prompt...`,
-      detailText: `Forum: ${matter.jurisdiction} • Task: ${assembled.practiceAreaName}`,
-    });
-
     const assistantMessageId = `msg-assistant-${Date.now()}`;
     const docs = this.db.listDocuments(matterId);
+    const usageCalls: UsageCallBreakdown[] = [];
+    let streamedRehydratedText = '';
+    let fallbackCompletedDraft = '';
+    let activeRehydrator: StreamingPiiRehydrator | null = null;
+    let activeStreamPhase: AgentProgressEvent['phase'] = 'drafting_primary';
+    let effectivePrimaryProvider: LLMProviderId = advConfig.primaryProvider;
+    let effectivePrimaryModel = advConfig.primaryModel;
+    let selectedTier: LegalMessage['routeTier'] = 'FRONTIER_REASONING';
+    let decisionLogRef: Awaited<ReturnType<LocalPrivacyModelRouter['evaluateAndScrub']>>['decisionLog'] | null = null;
+    let toolCallsRef: ToolCallRecord[] = [];
 
-    // 3. Grounded Matter Corpus & Legal Verification Tool Loop
-    const {
-      toolCalls,
-      toolContextStr,
-      isVermontCriminal,
-      isExhaustiveMode,
-      exhaustiveResult,
-      corpusTokenBudget,
-    } = await this.retrieveTurnContext({
-      matter,
-      docs,
-      userPrompt,
-      primaryModel: advConfig.primaryModel,
-      searchMatterRecord,
-      emit,
-    });
+    const recordUsageCall = (
+      role: UsageCallBreakdown['role'],
+      provider: LLMProviderId,
+      model: string,
+      metrics?: {
+        inputTokens: number;
+        outputTokens: number;
+        cachedTokens: number;
+        estimatedCostUSD: number;
+        isEstimated: boolean;
+      },
+      fallbackInput = '',
+      fallbackOutput = ''
+    ) => {
+      const m =
+        metrics ||
+        buildEstimatedUsage({
+          provider,
+          model,
+          inputText: fallbackInput,
+          outputText: fallbackOutput,
+        });
+      usageCalls.push({
+        role,
+        provider,
+        model,
+        inputTokens: m.inputTokens,
+        outputTokens: m.outputTokens,
+        cachedTokens: m.cachedTokens,
+        costUSD: m.estimatedCostUSD,
+        isEstimated: m.isEstimated,
+      });
+    };
 
-    const isInformational =
-      !isExhaustiveMode && MultiLLMClient.isInformationalInquiry(userPrompt);
+    const startStreamPass = (
+      rehydrator: StreamingPiiRehydrator,
+      phase: AgentProgressEvent['phase'],
+      reset = false
+    ) => {
+      activeRehydrator = rehydrator;
+      activeStreamPhase = phase;
+      if (reset) {
+        streamedRehydratedText = '';
+        onStreamChunk?.({
+          turnId,
+          matterId,
+          issueId: effectiveIssueId,
+          phase,
+          delta: '',
+          fullText: '',
+          reset: true,
+        });
+      }
+    };
 
-    // 3.5 Fail-Closed On-Device ONNX PII Shield & Deterministic Smart Routing
-    const routingResult = await this.privacyRouter.evaluateAndScrub({
-      matter,
-      userPrompt,
-      corpusExcerpts: toolContextStr,
-      systemPrompts: assembled,
-      documentFilenames: docs.map((d) => d.fileName),
-      extraConfidentialEntities,
-      turnNumber: this.db.listMessages(matterId).length + 1,
-      overrideProvider: advConfig.primaryProvider,
-      overrideModel: advConfig.primaryModel,
-    });
+    const makeChunkHandler = (rehydrator: StreamingPiiRehydrator) => (rawChunk: string) => {
+      const safeDelta = rehydrator.push(rawChunk);
+      if (!safeDelta) return;
+      streamedRehydratedText += safeDelta;
+      onStreamChunk?.({
+        turnId,
+        matterId,
+        issueId: effectiveIssueId,
+        phase: activeStreamPhase,
+        delta: safeDelta,
+        fullText: streamedRehydratedText,
+      });
+    };
 
-    // Record user prompt only after fail-closed PII engine and leak guard succeed
-    this.db.insertMessage(userMessage);
+    const flushStreamPass = (rehydrator: StreamingPiiRehydrator) => {
+      const tail = rehydrator.flush();
+      if (!tail) return;
+      streamedRehydratedText += tail;
+      onStreamChunk?.({
+        turnId,
+        matterId,
+        issueId: effectiveIssueId,
+        phase: activeStreamPhase,
+        delta: tail,
+        fullText: streamedRehydratedText,
+      });
+    };
 
-    const { scrubbedPrompt, scrubbedCorpus, vault, decisionLog, selectedTier } = routingResult;
-    const scrubbedAssembled = routingResult.scrubbedSystemPrompts
-      ? {
-          ...assembled,
-          primarySystemPrompt: routingResult.scrubbedSystemPrompts.primarySystemPrompt,
-          citationAuditorSystemPrompt:
-            routingResult.scrubbedSystemPrompts.citationAuditorSystemPrompt,
-          opposingCounselSystemPrompt:
-            routingResult.scrubbedSystemPrompts.opposingCounselSystemPrompt,
-        }
-      : assembled;
-    const effectivePrimaryModel = routingResult.selectedModel;
-    const effectivePrimaryProvider = routingResult.selectedProvider || advConfig.primaryProvider;
+    try {
+      throwIfAborted();
 
-    emit({
-      phase: 'assembling_prompt',
-      statusText: `Privileged PII Shield: ${decisionLog.piiAudit.entitiesDetectedCount} identifier(s) redacted \u2022 Route: ${selectedTier}`,
-      detailText: `Task: ${decisionLog.classification.inferredIntent} \u2022 Model: ${effectivePrimaryModel} (Est. Savings: $${decisionLog.costEstimate.estimatedSavingsUSD.toFixed(4)})`,
-    });
+      emit({
+        phase: 'assembling_prompt',
+        statusText: `Assembling ${assembled.profileName} System Prompt...`,
+        detailText: `Forum: ${matter.jurisdiction} • Task: ${assembled.practiceAreaName}`,
+      });
 
-    // 4. Primary Model Drafting Pass
-    emit({
-      phase: 'drafting_primary',
-      statusText: isInformational
-        ? `Preparing casework advisory response with ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})...`
-        : `Drafting initial legal analysis with ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})...`,
-      detailText: isInformational
-        ? `Synthesizing ${matter.name} file details and procedural posture`
-        : `Applying ${assembled.profileName} instructions & CourtListener MCP verification to retrieved evidence`,
-    });
+      // 3. Grounded Matter Corpus & Legal Verification Tool Loop
+      const retrievalPrompt =
+        isReferentialFollowUpPrompt(userPrompt) && history.lastUserPrompt
+          ? `${userPrompt} ${history.lastUserPrompt.slice(0, 200)}`
+          : userPrompt;
+      const {
+        toolCalls,
+        toolContextStr,
+        isVermontCriminal,
+        isExhaustiveMode,
+        exhaustiveResult,
+        corpusTokenBudget,
+      } = await this.retrieveTurnContext({
+        matter,
+        docs,
+        userPrompt: retrievalPrompt,
+        primaryModel: advConfig.primaryModel,
+        searchMatterRecord,
+        emit,
+      });
+      toolCallsRef = toolCalls;
+      throwIfAborted();
 
-    let candidateDraft = '';
-    let primaryCallFailed = false;
-    const hasLivePrimary = this.llmClient.hasLiveCredentials(
-      effectivePrimaryProvider
-    );
+      const isInformational = !isExhaustiveMode && isFastSinglePass;
 
-    if (hasLivePrimary) {
-      try {
-        if (isExhaustiveMode && exhaustiveResult) {
-          const scannedDocs = docs.filter(
-            (d) => d.extractionStatus === 'scanned_no_text'
-          );
-          const scannedNotice =
-            scannedDocs.length > 0
-              ? `\n\n> **Scanned PDF Notice:** ${scannedDocs.length} exhibit(s) have no embedded text layer and were not searched (${scannedDocs
-                  .map((d) => `${d.title} [${d.batesRange}]`)
-                  .join(', ')}). Use **Extract Text** in the Exhibits pane to make them searchable.`
-              : '';
+      // 3.5 Fail-Closed On-Device ONNX PII Shield & Deterministic Smart Routing
+      const routingResult = await this.privacyRouter.evaluateAndScrub({
+        matter,
+        userPrompt,
+        corpusExcerpts: toolContextStr,
+        conversationHistory: history.messages,
+        taskIntent,
+        responseStyle: effectiveStyle,
+        hasPriorWorkProduct: history.hasPriorWorkProduct,
+        systemPrompts: assembled,
+        documentFilenames: docs.map((d) => d.fileName),
+        extraConfidentialEntities,
+        turnNumber: workstreamMessages.length + 1,
+        overrideProvider: advConfig.primaryProvider,
+        overrideModel: advConfig.primaryModel,
+      });
+      throwIfAborted();
 
-          if (exhaustiveResult.allHits.length === 0) {
-            candidateDraft = this.buildDeterministicExhaustiveReport(
-              userPrompt,
-              exhaustiveResult,
-              docs
+      // Record user prompt only after fail-closed PII engine and leak guard succeed
+      this.db.insertMessage(userMessage);
+      userMessagePersisted = true;
+
+      const {
+        scrubbedPrompt,
+        scrubbedCorpus,
+        scrubbedHistory,
+        vault,
+        decisionLog,
+      } = routingResult;
+      selectedTier = routingResult.selectedTier;
+      decisionLogRef = decisionLog;
+      const scrubbedAssembled = routingResult.scrubbedSystemPrompts
+        ? {
+            ...assembled,
+            primarySystemPrompt: routingResult.scrubbedSystemPrompts.primarySystemPrompt,
+            citationAuditorSystemPrompt:
+              routingResult.scrubbedSystemPrompts.citationAuditorSystemPrompt,
+            opposingCounselSystemPrompt:
+              routingResult.scrubbedSystemPrompts.opposingCounselSystemPrompt,
+          }
+        : assembled;
+      effectivePrimaryModel = routingResult.selectedModel;
+      effectivePrimaryProvider = routingResult.selectedProvider || advConfig.primaryProvider;
+
+      emit({
+        phase: 'assembling_prompt',
+        statusText: `Privileged PII Shield: ${decisionLog.piiAudit.entitiesDetectedCount} identifier(s) redacted \u2022 Route: ${selectedTier}`,
+        detailText: `Task: ${decisionLog.classification.inferredIntent} \u2022 Model: ${effectivePrimaryModel} (Est. Savings: $${decisionLog.costEstimate.estimatedSavingsUSD.toFixed(4)})`,
+      });
+
+      // 4. Primary Model Drafting Pass
+      emit({
+        phase: 'drafting_primary',
+        statusText: isInformational
+          ? `Preparing ${taskIntent === 'lookup_extract' ? 'record lookup' : 'summary'} with ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})...`
+          : `Drafting initial legal analysis with ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})...`,
+        detailText: isInformational
+          ? `Synthesizing ${matter.name} file details and record pinpoints`
+          : `Applying ${assembled.profileName} instructions & CourtListener MCP verification to retrieved evidence`,
+      });
+
+      let candidateDraft = '';
+      let primaryCallFailed = false;
+      const hasLivePrimary = this.llmClient.hasLiveCredentials(
+        effectivePrimaryProvider
+      );
+
+      if (hasLivePrimary) {
+        try {
+          if (isExhaustiveMode && exhaustiveResult) {
+            const scannedDocs = docs.filter(
+              (d) => d.extractionStatus === 'scanned_no_text'
             );
-          } else if (exhaustiveResult.batches.length === 1) {
-            const singlePayload = [
-              `EXHAUSTIVE MATTER RECORD SEARCH (${exhaustiveResult.totalMatchingChunks} matching passage(s) across ${exhaustiveResult.totalMatchingDocuments} document(s)):`,
-              scrubbedCorpus,
-              `ATTORNEY QUERY:\n${scrubbedPrompt}`,
-              `Compile one complete, deduplicated, page- and Bates-anchored report preserving EVERY matching occurrence above. Do not omit any hit.`,
-            ].join('\n\n');
-            vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, singlePayload]);
-            const liveRes = await this.llmClient.generateText({
-              provider: effectivePrimaryProvider,
-              model: effectivePrimaryModel,
-              systemPrompt: scrubbedAssembled.primarySystemPrompt,
-              userPrompt: singlePayload,
-            });
-            candidateDraft =
-              liveRes.text && liveRes.text.trim().length > 0
-                ? `${liveRes.text.trim()}${
-                    scannedNotice && !/scanned pdf notice/i.test(liveRes.text)
-                      ? scannedNotice
-                      : ''
-                  }`
-                : this.buildDeterministicExhaustiveReport(
-                    userPrompt,
-                    exhaustiveResult,
-                    docs
-                  );
-          } else {
-            // Map-reduce across every token-budgeted batch so 1,000+ page productions never miss hits or overflow context
-            const batchSummaries: string[] = [];
-            const scrubbedBatchesForAudit: string[] = [];
-            const allowlist = vault.getAllowlistSet();
+            const scannedNotice =
+              scannedDocs.length > 0
+                ? `\n\n> **Scanned PDF Notice:** ${scannedDocs.length} exhibit(s) have no embedded text layer and were not searched (${scannedDocs
+                    .map((d) => `${d.title} [${d.batesRange}]`)
+                    .join(', ')}). Use **Extract Text** in the Exhibits pane to make them searchable.`
+                : '';
 
-            for (let bIdx = 0; bIdx < exhaustiveResult.batches.length; bIdx++) {
-              const rawBatch = exhaustiveResult.batches[bIdx];
-              emit({
-                phase: 'drafting_primary',
-                statusText: `Scanning Matter Record batch ${bIdx + 1} of ${exhaustiveResult.batches.length} (${effectivePrimaryModel})...`,
-                detailText: `Map-reduce pass over ${exhaustiveResult.totalMatchingChunks} matching passages`,
-              });
-
-              const batchEntities = await this.privacyRouter
-                .getPiiClassifier()
-                .extractContextualEntities(rawBatch, { allowlist });
-              if (batchEntities.length > 0) {
-                vault.registerMatterRoster(matter, batchEntities);
-              }
-              const scrubbedBatch = vault.scrub(rawBatch).scrubbedText;
-              scrubbedBatchesForAudit.push(scrubbedBatch);
-              const mapPayload = [
-                `EXHAUSTIVE RECORD SEARCH — BATCH ${bIdx + 1} OF ${exhaustiveResult.batches.length}:`,
-                scrubbedBatch,
-                `ATTORNEY QUERY:\n${scrubbedPrompt}`,
-                `List EVERY matching fact, document title, Bates stamp, page number, and key quote from this batch. Do not omit any hit.`,
-              ].join('\n\n');
-              vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, mapPayload]);
-
-              const mapRes = await this.llmClient.generateText({
-                provider: effectivePrimaryProvider,
-                model: effectivePrimaryModel,
-                systemPrompt: scrubbedAssembled.primarySystemPrompt,
-                userPrompt: mapPayload,
-              });
-              if (mapRes.text && mapRes.text.trim()) {
-                batchSummaries.push(
-                  `### Batch ${bIdx + 1}/${exhaustiveResult.batches.length}\n${mapRes.text.trim()}`
-                );
-              }
-            }
-
-            // Persist any new pseudonyms discovered in Batches 2..N and refresh the turn's PII audit
-            this.db.saveMatterPiiVaultCipher(matter.id, vault.exportVaultEncrypted());
-            decisionLog.piiAudit = vault.buildCombinedAudit(
-              scrubbedPrompt,
-              scrubbedBatchesForAudit.join('\n\n'),
-              scrubbedAssembled.primarySystemPrompt
-            );
-
-            if (batchSummaries.length > 0) {
-              // Hierarchical token-budgeted reduce: never slice or drop later batches
-              const reduceBudgetTokens = Math.max(
-                1500,
-                Math.floor(corpusTokenBudget * 0.8)
-              );
-              let currentLevel = batchSummaries;
-              let reduceRound = 0;
-
-              while (reduceRound < 3) {
-                const joined = currentLevel.join('\n\n');
-                if (estimateTokens(joined) <= reduceBudgetTokens) {
-                  const safeJoined = vault.scrub(joined).scrubbedText;
-                  const reducePayload = [
-                    `CONSOLIDATED EXHAUSTIVE RECORD SEARCH FINDINGS (${exhaustiveResult.totalMatchingChunks} total matching passages across ${exhaustiveResult.totalMatchingDocuments} documents):`,
-                    safeJoined,
-                    `ATTORNEY QUERY:\n${scrubbedPrompt}`,
-                    `Synthesize all findings into one complete, deduplicated, page- and Bates-anchored report preserving every occurrence found across all batches.`,
-                  ].join('\n\n');
-                  vault.assertNoLeaks([
-                    scrubbedAssembled.primarySystemPrompt,
-                    reducePayload,
-                  ]);
-                  const reduceRes = await this.llmClient.generateText({
-                    provider: effectivePrimaryProvider,
-                    model: effectivePrimaryModel,
-                    systemPrompt: scrubbedAssembled.primarySystemPrompt,
-                    userPrompt: reducePayload,
-                  });
-                  candidateDraft =
-                    reduceRes.text && reduceRes.text.trim().length > 0
-                      ? reduceRes.text.trim()
-                      : joined;
-                  break;
-                }
-
-                // Partition currentLevel into groups that each fit within reduceBudgetTokens
-                const groups: string[][] = [];
-                let activeGroup: string[] = [];
-                let activeTokens = 0;
-                for (const item of currentLevel) {
-                  const itemTokens = estimateTokens(item) + 4;
-                  if (
-                    activeGroup.length > 0 &&
-                    activeTokens + itemTokens > reduceBudgetTokens
-                  ) {
-                    groups.push(activeGroup);
-                    activeGroup = [];
-                    activeTokens = 0;
-                  }
-                  activeGroup.push(item);
-                  activeTokens += itemTokens;
-                }
-                if (activeGroup.length > 0) {
-                  groups.push(activeGroup);
-                }
-
-                // Guard against non-shrinking single group
-                if (groups.length <= 1) {
-                  candidateDraft = joined;
-                  break;
-                }
-
-                reduceRound++;
-                const nextLevel: string[] = [];
-                for (let gIdx = 0; gIdx < groups.length; gIdx++) {
-                  emit({
-                    phase: 'drafting_primary',
-                    statusText: `Consolidating Matter Record findings (round ${reduceRound}, group ${gIdx + 1} of ${groups.length})...`,
-                  });
-                  const safeGroup = vault.scrub(groups[gIdx].join('\n\n')).scrubbedText;
-                  const groupPayload = [
-                    `INTERMEDIATE EXHAUSTIVE RECORD SYNTHESIS — ROUND ${reduceRound}, GROUP ${gIdx + 1} OF ${groups.length}:`,
-                    safeGroup,
-                    `ATTORNEY QUERY:\n${scrubbedPrompt}`,
-                    `Merge and deduplicate these batch findings into concise page- and Bates-anchored entries without dropping a single matching page or Bates stamp.`,
-                  ].join('\n\n');
-                  vault.assertNoLeaks([
-                    scrubbedAssembled.primarySystemPrompt,
-                    groupPayload,
-                  ]);
-                  const groupRes = await this.llmClient.generateText({
-                    provider: effectivePrimaryProvider,
-                    model: effectivePrimaryModel,
-                    systemPrompt: scrubbedAssembled.primarySystemPrompt,
-                    userPrompt: groupPayload,
-                  });
-                  nextLevel.push(
-                    groupRes.text && groupRes.text.trim().length > 0
-                      ? groupRes.text.trim()
-                      : groups[gIdx].join('\n\n')
-                  );
-                }
-                currentLevel = nextLevel;
-                if (reduceRound >= 3) {
-                  candidateDraft = currentLevel.join('\n\n');
-                }
-              }
-
-              if (
-                scannedNotice &&
-                candidateDraft &&
-                !/scanned pdf notice/i.test(candidateDraft)
-              ) {
-                candidateDraft = `${candidateDraft}${scannedNotice}`;
-              }
-            } else {
+            if (exhaustiveResult.allHits.length === 0) {
               candidateDraft = this.buildDeterministicExhaustiveReport(
                 userPrompt,
                 exhaustiveResult,
                 docs
               );
-            }
-          }
-        } else {
-          const primaryUserPayload = `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}\n\nATTORNEY INSTRUCTION:\n${scrubbedPrompt}`;
-          vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, primaryUserPayload]);
-          const liveRes = await this.llmClient.generateText({
-            provider: effectivePrimaryProvider,
-            model: effectivePrimaryModel,
-            systemPrompt: scrubbedAssembled.primarySystemPrompt,
-            userPrompt: primaryUserPayload,
-          });
-          if (liveRes.text && liveRes.text.trim().length > 0) {
-            candidateDraft = liveRes.text.trim();
-            if (MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)) {
-              try {
-                const safePartial = vault.scrub(candidateDraft).scrubbedText;
-                const contPayload = [
-                  `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}`,
-                  `ATTORNEY INSTRUCTION:\n${scrubbedPrompt}`,
-                  `PARTIAL DRAFT ALREADY GENERATED (CUT OFF MID-DOCUMENT):\n${safePartial}`,
-                  `Continue and complete the remainder of the legal work product in full (including all factual allegations with Bates pinpoints, all counts/causes of action, and the prayer for relief) without repeating the text already generated above.`,
+            } else if (exhaustiveResult.batches.length === 1) {
+              const singlePayload = [
+                `EXHAUSTIVE MATTER RECORD SEARCH (${exhaustiveResult.totalMatchingChunks} matching passage(s) across ${exhaustiveResult.totalMatchingDocuments} document(s)):`,
+                scrubbedCorpus,
+                `ATTORNEY QUERY:\n${scrubbedPrompt}`,
+                `Compile one complete, deduplicated, page- and Bates-anchored report preserving EVERY matching occurrence above. Do not omit any hit.`,
+              ].join('\n\n');
+              vault.assertNoLeaks([
+                scrubbedAssembled.primarySystemPrompt,
+                singlePayload,
+                ...scrubbedHistory.map((m) => m.content),
+              ]);
+              const rehydrator = vault.createStreamingRehydrator();
+              startStreamPass(rehydrator, 'drafting_primary', true);
+              const liveRes = await this.llmClient.generateText({
+                provider: effectivePrimaryProvider,
+                model: effectivePrimaryModel,
+                systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                userPrompt: singlePayload,
+                conversationHistory: scrubbedHistory,
+                signal,
+                onChunk: makeChunkHandler(rehydrator),
+              });
+              flushStreamPass(rehydrator);
+              recordUsageCall(
+                'primary',
+                liveRes.providerUsed || effectivePrimaryProvider,
+                liveRes.modelUsed || effectivePrimaryModel,
+                liveRes.usage,
+                `${scrubbedAssembled.primarySystemPrompt}\n${singlePayload}`,
+                liveRes.text || ''
+              );
+              candidateDraft =
+                liveRes.text && liveRes.text.trim().length > 0
+                  ? `${liveRes.text.trim()}${
+                      scannedNotice && !/scanned pdf notice/i.test(liveRes.text)
+                        ? scannedNotice
+                        : ''
+                    }`
+                  : this.buildDeterministicExhaustiveReport(
+                      userPrompt,
+                      exhaustiveResult,
+                      docs
+                    );
+            } else {
+              // Map-reduce across every token-budgeted batch so 1,000+ page productions never miss hits or overflow context
+              const batchSummaries: string[] = [];
+              const scrubbedBatchesForAudit: string[] = [];
+              const allowlist = vault.getAllowlistSet();
+
+              for (let bIdx = 0; bIdx < exhaustiveResult.batches.length; bIdx++) {
+                throwIfAborted();
+                const rawBatch = exhaustiveResult.batches[bIdx];
+                emit({
+                  phase: 'drafting_primary',
+                  statusText: `Scanning Matter Record batch ${bIdx + 1} of ${exhaustiveResult.batches.length} (${effectivePrimaryModel})...`,
+                  detailText: `Map-reduce pass over ${exhaustiveResult.totalMatchingChunks} matching passages`,
+                });
+
+                const batchEntities = await this.privacyRouter
+                  .getPiiClassifier()
+                  .extractContextualEntities(rawBatch, { allowlist });
+                if (batchEntities.length > 0) {
+                  vault.registerMatterRoster(matter, batchEntities);
+                }
+                const scrubbedBatch = vault.scrub(rawBatch).scrubbedText;
+                scrubbedBatchesForAudit.push(scrubbedBatch);
+                const mapPayload = [
+                  `EXHAUSTIVE RECORD SEARCH — BATCH ${bIdx + 1} OF ${exhaustiveResult.batches.length}:`,
+                  scrubbedBatch,
+                  `ATTORNEY QUERY:\n${scrubbedPrompt}`,
+                  `List EVERY matching fact, document title, Bates stamp, page number, and key quote from this batch. Do not omit any hit.`,
                 ].join('\n\n');
-                vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, contPayload]);
-                const contRes = await this.llmClient.generateText({
+                vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, mapPayload]);
+
+                const mapRes = await this.llmClient.generateText({
                   provider: effectivePrimaryProvider,
                   model: effectivePrimaryModel,
                   systemPrompt: scrubbedAssembled.primarySystemPrompt,
-                  userPrompt: contPayload,
+                  userPrompt: mapPayload,
+                  signal,
                 });
-                if (contRes.text && contRes.text.trim().length > 0) {
-                  candidateDraft = `${candidateDraft.trimEnd()}\n\n${contRes.text.trim()}`;
+                recordUsageCall(
+                  'map_batch',
+                  mapRes.providerUsed || effectivePrimaryProvider,
+                  mapRes.modelUsed || effectivePrimaryModel,
+                  mapRes.usage,
+                  `${scrubbedAssembled.primarySystemPrompt}\n${mapPayload}`,
+                  mapRes.text || ''
+                );
+                if (mapRes.text && mapRes.text.trim()) {
+                  batchSummaries.push(
+                    `### Batch ${bIdx + 1}/${exhaustiveResult.batches.length}\n${mapRes.text.trim()}`
+                  );
                 }
-              } catch {
-                // Fall through to grounded completion if continuation call fails
               }
 
-              if (MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)) {
-                const completed = this.llmClient.completeCutOffLegalDraft({
-                  partialDraft: candidateDraft,
-                  userPrompt,
-                  matter,
-                  docs,
-                  isRevisionPass: false,
-                });
-                candidateDraft = completed.draftText;
-                const extraFromCompletion = await this.privacyRouter
-                  .getPiiClassifier()
-                  .extractContextualEntities(candidateDraft, {
-                    allowlist: vault.getAllowlistSet(),
-                  });
-                if (extraFromCompletion.length > 0) {
-                  vault.registerMatterRoster(matter, extraFromCompletion);
+              // Persist any new pseudonyms discovered in Batches 2..N and refresh the turn's PII audit
+              this.db.saveMatterPiiVaultCipher(matter.id, vault.exportVaultEncrypted());
+              decisionLog.piiAudit = vault.buildCombinedAudit(
+                scrubbedPrompt,
+                scrubbedBatchesForAudit.join('\n\n'),
+                scrubbedAssembled.primarySystemPrompt,
+                scrubbedHistory.map((m) => m.content).join('\n\n')
+              );
+
+              if (batchSummaries.length > 0) {
+                // Hierarchical token-budgeted reduce: never slice or drop later batches
+                const reduceBudgetTokens = Math.max(
+                  1500,
+                  Math.floor(corpusTokenBudget * 0.8)
+                );
+                let currentLevel = batchSummaries;
+                let reduceRound = 0;
+
+                while (reduceRound < 3) {
+                  throwIfAborted();
+                  const joined = currentLevel.join('\n\n');
+                  if (estimateTokens(joined) <= reduceBudgetTokens) {
+                    const safeJoined = vault.scrub(joined).scrubbedText;
+                    const reducePayload = [
+                      `CONSOLIDATED EXHAUSTIVE RECORD SEARCH FINDINGS (${exhaustiveResult.totalMatchingChunks} total matching passages across ${exhaustiveResult.totalMatchingDocuments} documents):`,
+                      safeJoined,
+                      `ATTORNEY QUERY:\n${scrubbedPrompt}`,
+                      `Synthesize all findings into one complete, deduplicated, page- and Bates-anchored report preserving every occurrence found across all batches.`,
+                    ].join('\n\n');
+                    vault.assertNoLeaks([
+                      scrubbedAssembled.primarySystemPrompt,
+                      reducePayload,
+                    ]);
+                    const reduceRehydrator = vault.createStreamingRehydrator();
+                    startStreamPass(reduceRehydrator, 'drafting_primary', true);
+                    const reduceRes = await this.llmClient.generateText({
+                      provider: effectivePrimaryProvider,
+                      model: effectivePrimaryModel,
+                      systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                      userPrompt: reducePayload,
+                      signal,
+                      onChunk: makeChunkHandler(reduceRehydrator),
+                    });
+                    flushStreamPass(reduceRehydrator);
+                    recordUsageCall(
+                      'reduce',
+                      reduceRes.providerUsed || effectivePrimaryProvider,
+                      reduceRes.modelUsed || effectivePrimaryModel,
+                      reduceRes.usage,
+                      `${scrubbedAssembled.primarySystemPrompt}\n${reducePayload}`,
+                      reduceRes.text || ''
+                    );
+                    candidateDraft =
+                      reduceRes.text && reduceRes.text.trim().length > 0
+                        ? reduceRes.text.trim()
+                        : joined;
+                    break;
+                  }
+
+                  // Partition currentLevel into groups that each fit within reduceBudgetTokens
+                  const groups: string[][] = [];
+                  let activeGroup: string[] = [];
+                  let activeTokens = 0;
+                  for (const item of currentLevel) {
+                    const itemTokens = estimateTokens(item) + 4;
+                    if (
+                      activeGroup.length > 0 &&
+                      activeTokens + itemTokens > reduceBudgetTokens
+                    ) {
+                      groups.push(activeGroup);
+                      activeGroup = [];
+                      activeTokens = 0;
+                    }
+                    activeGroup.push(item);
+                    activeTokens += itemTokens;
+                  }
+                  if (activeGroup.length > 0) {
+                    groups.push(activeGroup);
+                  }
+
+                  if (groups.length <= 1) {
+                    candidateDraft = joined;
+                    break;
+                  }
+
+                  reduceRound++;
+                  const nextLevel: string[] = [];
+                  for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+                    throwIfAborted();
+                    emit({
+                      phase: 'drafting_primary',
+                      statusText: `Consolidating Matter Record findings (round ${reduceRound}, group ${gIdx + 1} of ${groups.length})...`,
+                    });
+                    const safeGroup = vault.scrub(groups[gIdx].join('\n\n')).scrubbedText;
+                    const groupPayload = [
+                      `INTERMEDIATE EXHAUSTIVE RECORD SYNTHESIS — ROUND ${reduceRound}, GROUP ${gIdx + 1} OF ${groups.length}:`,
+                      safeGroup,
+                      `ATTORNEY QUERY:\n${scrubbedPrompt}`,
+                      `Merge and deduplicate these batch findings into concise page- and Bates-anchored entries without dropping a single matching page or Bates stamp.`,
+                    ].join('\n\n');
+                    vault.assertNoLeaks([
+                      scrubbedAssembled.primarySystemPrompt,
+                      groupPayload,
+                    ]);
+                    const groupRes = await this.llmClient.generateText({
+                      provider: effectivePrimaryProvider,
+                      model: effectivePrimaryModel,
+                      systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                      userPrompt: groupPayload,
+                      signal,
+                    });
+                    recordUsageCall(
+                      'reduce',
+                      groupRes.providerUsed || effectivePrimaryProvider,
+                      groupRes.modelUsed || effectivePrimaryModel,
+                      groupRes.usage,
+                      `${scrubbedAssembled.primarySystemPrompt}\n${groupPayload}`,
+                      groupRes.text || ''
+                    );
+                    nextLevel.push(
+                      groupRes.text && groupRes.text.trim().length > 0
+                        ? groupRes.text.trim()
+                        : groups[gIdx].join('\n\n')
+                    );
+                  }
+                  currentLevel = nextLevel;
+                  if (reduceRound >= 3) {
+                    candidateDraft = currentLevel.join('\n\n');
+                  }
                 }
+
+                if (
+                  scannedNotice &&
+                  candidateDraft &&
+                  !/scanned pdf notice/i.test(candidateDraft)
+                ) {
+                  candidateDraft = `${candidateDraft}${scannedNotice}`;
+                }
+              } else {
+                candidateDraft = this.buildDeterministicExhaustiveReport(
+                  userPrompt,
+                  exhaustiveResult,
+                  docs
+                );
               }
             }
           } else {
-            primaryCallFailed = true;
-            const emptyErr = `[${effectivePrimaryProvider.toUpperCase()} Error (${effectivePrimaryModel})]: Model returned an empty response.`;
-            candidateDraft = [
-              `### Model Call Error — ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})`,
-              ``,
-              `**Error**: ${emptyErr}`,
-              ``,
-              `No draft was generated because the model returned an empty response. Verify the selected model ID (**${effectivePrimaryModel}**) and credentials in **Settings → Providers & Models**, or select another model in the composer picker.`,
-            ].join('\n');
-            emit({
-              phase: 'error',
-              statusText: emptyErr,
-            });
-          }
-        }
-      } catch (err) {
-        primaryCallFailed = true;
-        const errMsg = (err as Error).message.replace(/[\r\n]+/g, ' ');
-        const isNotLoggedIn =
-          /not logged in|please run \/login|unauthenticated/i.test(errMsg);
-        const readyAlternatives = this.db
-          .listProviderConfigs()
-          .filter(
-            (p) =>
-              p.enabled !== false &&
-              p.hasApiKey &&
-              p.id !== effectivePrimaryProvider
-          )
-          .flatMap((p) =>
-            p.availableModels.slice(0, 2).map((m) => `\`${m.id}\``)
-          )
-          .slice(0, 3);
-        const exampleModelsStr =
-          readyAlternatives.length > 0
-            ? readyAlternatives.join(', ')
-            : '`gpt-6-luna`, `gemini-3.8-pro`, or `claude-sonnet-5-5`';
-        const guidanceLine = isNotLoggedIn
-          ? `No draft was generated because **${effectivePrimaryProvider.toUpperCase()}** is not signed in. Open **Connect Agents** or **Settings → Agent Setup & Providers** to sign in (\`claude auth login\` for Claude Pro/Max/Ultra, \`claude auth login --console\` for Anthropic Console billing, or paste an \`ANTHROPIC_API_KEY\`), or choose an active model (such as ${exampleModelsStr}) in the composer picker.`
-          : `No draft was generated because the model call failed. Verify the selected model ID (**${effectivePrimaryModel}**) and API credentials in **Settings → Agent Setup & Providers**, or choose an active model (such as ${exampleModelsStr}) in the composer picker.`;
-        candidateDraft = [
-          `### Model Call Error — ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})`,
-          ``,
-          `**Error**: ${errMsg}`,
-          ``,
-          guidanceLine,
-        ].join('\n');
-        emit({
-          phase: 'error',
-          statusText: errMsg,
-        });
-      }
-    } else if (
-      !process.env.VITEST &&
-      effectivePrimaryProvider !== 'legal-simulator'
-    ) {
-      primaryCallFailed = true;
-      const missingCredErr = `[${effectivePrimaryProvider.toUpperCase()} Configuration Error (${effectivePrimaryModel})]: No active API key or authenticated agent session found for ${effectivePrimaryProvider}.`;
-      candidateDraft = [
-        `### Model Call Error — ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})`,
-        ``,
-        `**Error**: ${missingCredErr}`,
-        ``,
-        `No draft was generated. Configure your API key or sign in to this agent in **Settings → Providers & Models**, or select **Built-In Assistant** for offline test mode.`,
-      ].join('\n');
-      emit({
-        phase: 'error',
-        statusText: missingCredErr,
-      });
-    } else if (isExhaustiveMode && exhaustiveResult) {
-      candidateDraft = this.buildDeterministicExhaustiveReport(
-        userPrompt,
-        exhaustiveResult,
-        docs
-      );
-    } else {
-      const simulated = this.llmClient.generateGroundedLegalDraft({
-        userPrompt,
-        matter,
-        docs,
-        isRevisionPass: false,
-      });
-      candidateDraft = simulated.draftText;
-    }
-
-    const initialDraftBeforeReview = candidateDraft;
-    const allReviews: AdversarialReviewRecord[] = [];
-    let finalCitationAudit: CitationAuditEntry[] = [];
-    let revisionRoundsCompleted = 0;
-    let revisedRedlineContent: string | undefined;
-    let revisedRedlineRationale: string | undefined;
-
-    // 4.5 Post-Draft Citation Extraction & CourtListener / Local Corpus Verification
-    let postDraftCitationDossier = '';
-    if (!primaryCallFailed && candidateDraft.trim().length > 0) {
-      const verifyStart = Date.now();
-      emit({
-        phase: 'verifying_citations',
-        statusText: 'Extracting and verifying legal citations against CourtListener & matter authorities...',
-        detailText: 'Sending only extracted citation strings (zero client PII)',
-      });
-      const safeDraftForCitations = vault.scrub(candidateDraft).scrubbedText;
-      const verification = await this.citationVerifier.verifyDraftCitations(
-        matterId,
-        safeDraftForCitations,
-        docs
-      );
-      finalCitationAudit = verification.entries;
-      postDraftCitationDossier = verification.dossier
-        ? vault.scrub(verification.dossier).scrubbedText
-        : '';
-
-      const postVerifyToolCall: ToolCallRecord = {
-        id: `tc-cit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        toolName: 'verify_citation_lookup',
-        args: {
-          mode: 'post_draft',
-          extractedCount: verification.entries.length,
-          usedLiveCourtListener: verification.usedLiveCourtListener,
-        },
-        resultSummary: verification.summary,
-        rawOutput: verification.rawOutput,
-        durationMs: Math.max(12, Date.now() - verifyStart),
-        status: 'completed',
-      };
-      toolCalls.push(postVerifyToolCall);
-      emit({
-        phase: 'verifying_citations',
-        statusText: postVerifyToolCall.resultSummary,
-        toolCall: postVerifyToolCall,
-      });
-    }
-
-    // 5. Default Multi-LLM Adversarial Review Gate (runs for formal drafts or when review is explicitly enabled;
-    // skipped for exhaustive Matter Record search indexes so critics without Batches 2..N never strip hits)
-    const shouldRunReview =
-      !primaryCallFailed &&
-      !isExhaustiveMode &&
-      advConfig.mode !== 'direct_bypass' &&
-      (!isInformational || advConfig.mode === 'multi_llm_default');
-
-    if (shouldRunReview && !isInformational) {
-      emit({
-        phase: 'adversarial_review',
-        statusText:
-          advConfig.mode === 'multi_llm_default'
-            ? `Running Multi-LLM Adversarial Gate: ${advConfig.citationAuditorModel} (Citation Auditor) + ${advConfig.opposingCounselModel} (${
-                isVermontCriminal ? "Deputy State's Attorney Critic" : 'Opposing Counsel'
-              })...`
-            : `Running Single-Critic Citation Audit (${advConfig.citationAuditorModel})...`,
-        detailText:
-          'Auditing citations, record pinpoints, and legal reasoning before presenting final answer',
-      });
-
-      const scrubbedToolCalls: ToolCallRecord[] = toolCalls.map((tc) => ({
-        ...tc,
-        args: this.scrubToolArgs(
-          tc.args || {},
-          (val) => vault.scrub(val).scrubbedText
-        ),
-        rawOutput: vault.scrub(tc.rawOutput || '').scrubbedText,
-      }));
-
-      const safeCandidateDraft = vault.scrub(candidateDraft).scrubbedText;
-      vault.assertNoLeaks([
-        scrubbedAssembled.citationAuditorSystemPrompt,
-        scrubbedAssembled.opposingCounselSystemPrompt,
-        scrubbedPrompt,
-        safeCandidateDraft,
-        ...(postDraftCitationDossier ? [postDraftCitationDossier] : []),
-        ...scrubbedToolCalls.map((tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`),
-      ]);
-
-      const gateResult = await this.adversarialCoordinator.runAdversarialGate({
-        messageId: assistantMessageId,
-        round: 1,
-        userPrompt: scrubbedPrompt,
-        candidateDraft: safeCandidateDraft,
-        toolCalls: scrubbedToolCalls,
-        matter,
-        assembledPrompts: scrubbedAssembled,
-        config: advConfig,
-        citationDossier: postDraftCitationDossier,
-        citationAudit: finalCitationAudit,
-      });
-
-      finalCitationAudit = gateResult.updatedCitationAudit;
-
-      const rehydratedReviews: AdversarialReviewRecord[] = gateResult.reviews.map(
-        (rev) => ({
-          ...rev,
-          errorMessage: rev.errorMessage
-            ? this.privacyRouter.rehydrate(rev.errorMessage, vault)
-            : undefined,
-          dissentingConsiderations: this.privacyRouter.rehydrate(
-            rev.dissentingConsiderations || '',
-            vault
-          ),
-          objections: (rev.objections || []).map((obj) => ({
-            ...obj,
-            location: this.privacyRouter.rehydrate(obj.location || '', vault),
-            critique: this.privacyRouter.rehydrate(obj.critique || '', vault),
-            requiredFix: this.privacyRouter.rehydrate(
-              obj.requiredFix || '',
-              vault
-            ),
-          })),
-        })
-      );
-
-      allReviews.push(...rehydratedReviews);
-      for (const rev of rehydratedReviews) {
-        emit({
-          phase: 'adversarial_review',
-          statusText:
-            rev.status === 'ERROR' || rev.verdict === 'ERROR'
-              ? `${rev.criticTitle} (${rev.model}): ERROR — ${rev.errorMessage || 'Auditor unavailable'}`
-              : `${rev.criticTitle} (${rev.model}): ${rev.verdict} (${rev.objections.length} objection(s))`,
-          criticUpdate: rev,
-        });
-      }
-
-      // 6. Automated Revision Pass if Critics Raise Material Objections
-      if (gateResult.requiresRevision && advConfig.maxRevisionRounds >= 1) {
-        revisionRoundsCompleted = 1;
-        emit({
-          phase: 'revising_after_critique',
-          statusText: `Revising draft to cure ${gateResult.combinedObjections.length} adversarial objection(s)...`,
-          detailText:
-            'Primary model is incorporating Record Auditor & Opposing Critic objections and generating redline snapshot',
-        });
-
-        if (hasLivePrimary) {
-          try {
-            const objectionsFormatted = gateResult.combinedObjections
-              .map(
-                (o, i) =>
-                  `${i + 1}. [${o.category}] (${o.location}): ${o.critique}\n   Required Fix: ${o.requiredFix}`
-              )
-              .join('\n');
-            const safeObjectionsFormatted = vault.scrub(objectionsFormatted).scrubbedText;
-
-            const safeDraftForRevision = vault.scrub(candidateDraft).scrubbedText;
-            const isComplaintOrPetition = /\b(complaint|petition)\b/i.test(userPrompt);
-            const completionInstruction = isComplaintOrPetition
-              ? `Produce the COMPLETE, final, verified legal work product in full (including caption, all factual allegations with exact Bates pinpoints, all counts/causes of action, and prayer for relief), curing every objection above. Output the entire pleading directly in your response without omitting or truncating any section.`
-              : `Produce the COMPLETE, final, verified legal work product in full matching the requested filing/document type (including all factual record pinpoints, legal arguments, and conclusion/relief requested), curing every objection above. Output the entire document directly in your response without omitting or truncating any section.`;
-
-            const revUserPayload = [
-              `ORIGINAL ATTORNEY PROMPT:\n${scrubbedPrompt}`,
-              `RETRIEVED RECORD:\n${scrubbedCorpus}`,
-              `YOUR INITIAL CANDIDATE DRAFT:\n${safeDraftForRevision}`,
-              `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${safeObjectionsFormatted}`,
-              completionInstruction,
-            ].join('\n\n');
-            vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, revUserPayload]);
-
-            const revRes = await this.llmClient.generateText({
+            const primaryUserPayload = `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}\n\nATTORNEY INSTRUCTION:\n${scrubbedPrompt}`;
+            vault.assertNoLeaks([
+              scrubbedAssembled.primarySystemPrompt,
+              primaryUserPayload,
+              ...scrubbedHistory.map((m) => m.content),
+            ]);
+            const primaryRehydrator = vault.createStreamingRehydrator();
+            startStreamPass(primaryRehydrator, 'drafting_primary', true);
+            const liveRes = await this.llmClient.generateText({
               provider: effectivePrimaryProvider,
               model: effectivePrimaryModel,
               systemPrompt: scrubbedAssembled.primarySystemPrompt,
-              userPrompt: revUserPayload,
+              userPrompt: primaryUserPayload,
+              conversationHistory: scrubbedHistory,
+              signal,
+              onChunk: makeChunkHandler(primaryRehydrator),
             });
-            const revTrimmed = (revRes.text || '').trim();
-            if (revTrimmed.length > 0) {
-              if (MultiLLMClient.isDraftCutOff(revTrimmed, userPrompt)) {
-                const completedRev = this.llmClient.completeCutOffLegalDraft({
-                  partialDraft: revTrimmed,
-                  userPrompt,
-                  matter,
-                  docs,
-                  isRevisionPass: true,
-                  objectionsToCure: gateResult.combinedObjections,
-                });
-                candidateDraft = completedRev.draftText;
-                revisedRedlineContent = completedRev.proposedRedlineContent;
-              } else {
-                candidateDraft = revTrimmed;
-                revisedRedlineContent = revTrimmed;
+            flushStreamPass(primaryRehydrator);
+            recordUsageCall(
+              'primary',
+              liveRes.providerUsed || effectivePrimaryProvider,
+              liveRes.modelUsed || effectivePrimaryModel,
+              liveRes.usage,
+              `${scrubbedAssembled.primarySystemPrompt}\n${primaryUserPayload}`,
+              liveRes.text || ''
+            );
+            if (liveRes.text && liveRes.text.trim().length > 0) {
+              candidateDraft = liveRes.text.trim();
+              if (
+                !isInformational &&
+                MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)
+              ) {
+                try {
+                  throwIfAborted();
+                  const safePartial = vault.scrub(candidateDraft).scrubbedText;
+                  const contPayload = [
+                    `MATTER RECORD EVIDENCE & MCP AUTHORITY VERIFICATION:\n${scrubbedCorpus}`,
+                    `ATTORNEY INSTRUCTION:\n${scrubbedPrompt}`,
+                    `PARTIAL DRAFT ALREADY GENERATED (CUT OFF MID-DOCUMENT):\n${safePartial}`,
+                    `Continue and complete the remainder of the legal work product in full (including all factual allegations with Bates pinpoints, all counts/causes of action, and the prayer for relief) without repeating the text already generated above.`,
+                  ].join('\n\n');
+                  vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, contPayload]);
+                  const contRehydrator = vault.createStreamingRehydrator();
+                  startStreamPass(contRehydrator, 'drafting_primary', false);
+                  const contRes = await this.llmClient.generateText({
+                    provider: effectivePrimaryProvider,
+                    model: effectivePrimaryModel,
+                    systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                    userPrompt: contPayload,
+                    conversationHistory: scrubbedHistory,
+                    signal,
+                    onChunk: makeChunkHandler(contRehydrator),
+                  });
+                  flushStreamPass(contRehydrator);
+                  recordUsageCall(
+                    'continuation',
+                    contRes.providerUsed || effectivePrimaryProvider,
+                    contRes.modelUsed || effectivePrimaryModel,
+                    contRes.usage,
+                    `${scrubbedAssembled.primarySystemPrompt}\n${contPayload}`,
+                    contRes.text || ''
+                  );
+                  if (contRes.text && contRes.text.trim().length > 0) {
+                    candidateDraft = `${candidateDraft.trimEnd()}\n\n${contRes.text.trim()}`;
+                  }
+                } catch (contErr) {
+                  if (isTurnCancelledError(contErr) || signal?.aborted) {
+                    throw new TurnCancelledError();
+                  }
+                  // Fall through to grounded completion if continuation call fails
+                }
+
+                if (MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)) {
+                  const completed = this.llmClient.completeCutOffLegalDraft({
+                    partialDraft: candidateDraft,
+                    userPrompt,
+                    matter,
+                    docs,
+                    isRevisionPass: false,
+                  });
+                  candidateDraft = completed.draftText;
+                  const extraFromCompletion = await this.privacyRouter
+                    .getPiiClassifier()
+                    .extractContextualEntities(candidateDraft, {
+                      allowlist: vault.getAllowlistSet(),
+                    });
+                  if (extraFromCompletion.length > 0) {
+                    vault.registerMatterRoster(matter, extraFromCompletion);
+                  }
+                }
               }
-              revisedRedlineRationale = `Cured ${gateResult.combinedObjections.length} adversarial review objections.`;
             } else {
-              // Preserve the valid initial draft honestly without claiming objections were cured.
-              const reason = 'Revision model returned an empty response.';
+              primaryCallFailed = true;
+              const emptyErr = `[${effectivePrimaryProvider.toUpperCase()} Error (${effectivePrimaryModel})]: Model returned an empty response.`;
+              candidateDraft = [
+                `### Model Call Error — ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})`,
+                ``,
+                `**Error**: ${emptyErr}`,
+                ``,
+                `No draft was generated because the model returned an empty response. Verify the selected model ID (**${effectivePrimaryModel}**) and credentials in **Settings → Providers & Models**, or select another model in the composer picker.`,
+              ].join('\n');
+              emit({
+                phase: 'error',
+                statusText: emptyErr,
+              });
+            }
+          }
+        } catch (err) {
+          if (isTurnCancelledError(err) || signal?.aborted) {
+            throw new TurnCancelledError();
+          }
+          primaryCallFailed = true;
+          const errMsg = (err as Error).message.replace(/[\r\n]+/g, ' ');
+          const isNotLoggedIn =
+            /not logged in|please run \/login|unauthenticated/i.test(errMsg);
+          const readyAlternatives = this.db
+            .listProviderConfigs()
+            .filter(
+              (p) =>
+                p.enabled !== false &&
+                p.hasApiKey &&
+                p.id !== effectivePrimaryProvider
+            )
+            .flatMap((p) =>
+              p.availableModels.slice(0, 2).map((m) => `\`${m.id}\``)
+            )
+            .slice(0, 3);
+          const exampleModelsStr =
+            readyAlternatives.length > 0
+              ? readyAlternatives.join(', ')
+              : '`gpt-6-luna`, `gemini-3.8-pro`, or `claude-sonnet-5-5`';
+          const guidanceLine = isNotLoggedIn
+            ? `No draft was generated because **${effectivePrimaryProvider.toUpperCase()}** is not signed in. Open **Connect Agents** or **Settings → Agent Setup & Providers** to sign in (\`claude auth login\` for Claude Pro/Max/Ultra, \`claude auth login --console\` for Anthropic Console billing, or paste an \`ANTHROPIC_API_KEY\`), or choose an active model (such as ${exampleModelsStr}) in the composer picker.`
+            : `No draft was generated because the model call failed. Verify the selected model ID (**${effectivePrimaryModel}**) and API credentials in **Settings → Agent Setup & Providers**, or choose an active model (such as ${exampleModelsStr}) in the composer picker.`;
+          candidateDraft = [
+            `### Model Call Error — ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})`,
+            ``,
+            `**Error**: ${errMsg}`,
+            ``,
+            guidanceLine,
+          ].join('\n');
+          emit({
+            phase: 'error',
+            statusText: errMsg,
+          });
+        }
+      } else if (
+        !process.env.VITEST &&
+        effectivePrimaryProvider !== 'legal-simulator'
+      ) {
+        primaryCallFailed = true;
+        const missingCredErr = `[${effectivePrimaryProvider.toUpperCase()} Configuration Error (${effectivePrimaryModel})]: No active API key or authenticated agent session found for ${effectivePrimaryProvider}.`;
+        candidateDraft = [
+          `### Model Call Error — ${effectivePrimaryProvider.toUpperCase()} (${effectivePrimaryModel})`,
+          ``,
+          `**Error**: ${missingCredErr}`,
+          ``,
+          `No draft was generated. Configure your API key or sign in to this agent in **Settings → Providers & Models**, or select **Built-In Assistant** for offline test mode.`,
+        ].join('\n');
+        emit({
+          phase: 'error',
+          statusText: missingCredErr,
+        });
+      } else if (isExhaustiveMode && exhaustiveResult) {
+        candidateDraft = this.buildDeterministicExhaustiveReport(
+          userPrompt,
+          exhaustiveResult,
+          docs
+        );
+      } else {
+        const simulated = this.llmClient.generateGroundedLegalDraft({
+          userPrompt,
+          matter,
+          docs,
+          isRevisionPass: false,
+          responseStyle: effectiveStyle,
+          taskIntent,
+          conversationHistory: scrubbedHistory,
+        });
+        candidateDraft = simulated.draftText;
+        recordUsageCall(
+          'primary',
+          effectivePrimaryProvider,
+          effectivePrimaryModel,
+          buildEstimatedUsage({
+            provider: effectivePrimaryProvider,
+            model: effectivePrimaryModel,
+            inputText: `${scrubbedAssembled.primarySystemPrompt}\n${scrubbedCorpus}\n${scrubbedPrompt}`,
+            outputText: candidateDraft,
+          })
+        );
+      }
+
+      const initialDraftBeforeReview = candidateDraft;
+      if (!primaryCallFailed && candidateDraft.trim().length > 0) {
+        fallbackCompletedDraft = this.privacyRouter.rehydrate(candidateDraft, vault);
+      }
+      const allReviews: AdversarialReviewRecord[] = [];
+      let finalCitationAudit: CitationAuditEntry[] = [];
+      let revisionRoundsCompleted = 0;
+      let revisedRedlineContent: string | undefined;
+      let revisedRedlineRationale: string | undefined;
+
+      // 4.5 Post-Draft Citation Extraction & CourtListener / Local Corpus Verification
+      let postDraftCitationDossier = '';
+      if (!primaryCallFailed && candidateDraft.trim().length > 0) {
+        throwIfAborted();
+        const verifyStart = Date.now();
+        emit({
+          phase: 'verifying_citations',
+          statusText: 'Extracting and verifying legal citations against CourtListener & matter authorities...',
+          detailText: 'Sending only extracted citation strings (zero client PII)',
+        });
+        const safeDraftForCitations = vault.scrub(candidateDraft).scrubbedText;
+        const verification = await this.citationVerifier.verifyDraftCitations(
+          matterId,
+          safeDraftForCitations,
+          docs,
+          { signal }
+        );
+        finalCitationAudit = verification.entries;
+        postDraftCitationDossier = verification.dossier
+          ? vault.scrub(verification.dossier).scrubbedText
+          : '';
+
+        const postVerifyToolCall: ToolCallRecord = {
+          id: `tc-cit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          toolName: 'verify_citation_lookup',
+          args: {
+            mode: 'post_draft',
+            extractedCount: verification.entries.length,
+            usedLiveCourtListener: verification.usedLiveCourtListener,
+          },
+          resultSummary: verification.summary,
+          rawOutput: verification.rawOutput,
+          durationMs: Math.max(12, Date.now() - verifyStart),
+          status: 'completed',
+        };
+        toolCalls.push(postVerifyToolCall);
+        emit({
+          phase: 'verifying_citations',
+          statusText: postVerifyToolCall.resultSummary,
+          toolCall: postVerifyToolCall,
+        });
+      }
+
+      // 5. Default Multi-LLM Adversarial Review Gate — formal drafts only;
+      // quick lookup/extract and summarize/advisory turns skip the 3-call pipeline (and stay one click from Peer Review).
+      const shouldRunReview =
+        !primaryCallFailed &&
+        !isExhaustiveMode &&
+        !isFastSinglePass &&
+        advConfig.mode !== 'direct_bypass';
+
+      if (shouldRunReview) {
+        throwIfAborted();
+        emit({
+          phase: 'adversarial_review',
+          statusText:
+            advConfig.mode === 'multi_llm_default'
+              ? `Running Multi-LLM Adversarial Gate: ${advConfig.citationAuditorModel} (Citation Auditor) + ${advConfig.opposingCounselModel} (${
+                  isVermontCriminal ? "Deputy State's Attorney Critic" : 'Opposing Counsel'
+                })...`
+              : `Running Single-Critic Citation Audit (${advConfig.citationAuditorModel})...`,
+          detailText:
+            'Auditing citations, record pinpoints, and legal reasoning before presenting final answer',
+        });
+
+        const scrubbedToolCalls: ToolCallRecord[] = toolCalls.map((tc) => ({
+          ...tc,
+          args: this.scrubToolArgs(
+            tc.args || {},
+            (val) => vault.scrub(val).scrubbedText
+          ),
+          rawOutput: vault.scrub(tc.rawOutput || '').scrubbedText,
+        }));
+
+        const safeCandidateDraft = vault.scrub(candidateDraft).scrubbedText;
+        vault.assertNoLeaks([
+          scrubbedAssembled.citationAuditorSystemPrompt,
+          scrubbedAssembled.opposingCounselSystemPrompt,
+          scrubbedPrompt,
+          safeCandidateDraft,
+          ...(postDraftCitationDossier ? [postDraftCitationDossier] : []),
+          ...scrubbedToolCalls.map((tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`),
+        ]);
+
+        const gateResult = await this.adversarialCoordinator.runAdversarialGate({
+          messageId: assistantMessageId,
+          round: 1,
+          userPrompt: scrubbedPrompt,
+          candidateDraft: safeCandidateDraft,
+          toolCalls: scrubbedToolCalls,
+          matter,
+          assembledPrompts: scrubbedAssembled,
+          config: advConfig,
+          citationDossier: postDraftCitationDossier,
+          citationAudit: finalCitationAudit,
+          signal,
+        });
+        usageCalls.push(...gateResult.usageCalls);
+
+        finalCitationAudit = gateResult.updatedCitationAudit;
+
+        const rehydratedReviews: AdversarialReviewRecord[] = gateResult.reviews.map(
+          (rev) => ({
+            ...rev,
+            errorMessage: rev.errorMessage
+              ? this.privacyRouter.rehydrate(rev.errorMessage, vault)
+              : undefined,
+            dissentingConsiderations: this.privacyRouter.rehydrate(
+              rev.dissentingConsiderations || '',
+              vault
+            ),
+            objections: (rev.objections || []).map((obj) => ({
+              ...obj,
+              location: this.privacyRouter.rehydrate(obj.location || '', vault),
+              critique: this.privacyRouter.rehydrate(obj.critique || '', vault),
+              requiredFix: this.privacyRouter.rehydrate(
+                obj.requiredFix || '',
+                vault
+              ),
+            })),
+          })
+        );
+
+        allReviews.push(...rehydratedReviews);
+        for (const rev of rehydratedReviews) {
+          emit({
+            phase: 'adversarial_review',
+            statusText:
+              rev.status === 'ERROR' || rev.verdict === 'ERROR'
+                ? `${rev.criticTitle} (${rev.model}): ERROR — ${rev.errorMessage || 'Auditor unavailable'}`
+                : `${rev.criticTitle} (${rev.model}): ${rev.verdict} (${rev.objections.length} objection(s))`,
+            criticUpdate: rev,
+          });
+        }
+
+        // 6. Automated Revision Pass if Critics Raise Material Objections
+        if (gateResult.requiresRevision && advConfig.maxRevisionRounds >= 1) {
+          throwIfAborted();
+          revisionRoundsCompleted = 1;
+          emit({
+            phase: 'revising_after_critique',
+            statusText: `Revising draft to cure ${gateResult.combinedObjections.length} adversarial objection(s)...`,
+            detailText:
+              'Primary model is incorporating Record Auditor & Opposing Critic objections and generating redline snapshot',
+          });
+
+          if (hasLivePrimary) {
+            try {
+              const objectionsFormatted = gateResult.combinedObjections
+                .map(
+                  (o, i) =>
+                    `${i + 1}. [${o.category}] (${o.location}): ${o.critique}\n   Required Fix: ${o.requiredFix}`
+                )
+                .join('\n');
+              const safeObjectionsFormatted = vault.scrub(objectionsFormatted).scrubbedText;
+
+              const safeDraftForRevision = vault.scrub(candidateDraft).scrubbedText;
+              const isComplaintOrPetition = /\b(complaint|petition)\b/i.test(userPrompt);
+              const completionInstruction = isComplaintOrPetition
+                ? `Produce the COMPLETE, final, verified legal work product in full (including caption, all factual allegations with exact Bates pinpoints, all counts/causes of action, and prayer for relief), curing every objection above. Output the entire pleading directly in your response without omitting or truncating any section.`
+                : `Produce the COMPLETE, final, verified legal work product in full matching the requested filing/document type (including all factual record pinpoints, legal arguments, and conclusion/relief requested), curing every objection above. Output the entire document directly in your response without omitting or truncating any section.`;
+
+              const revUserPayload = [
+                `ORIGINAL ATTORNEY PROMPT:\n${scrubbedPrompt}`,
+                `RETRIEVED RECORD:\n${scrubbedCorpus}`,
+                `YOUR INITIAL CANDIDATE DRAFT:\n${safeDraftForRevision}`,
+                `MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE:\n${safeObjectionsFormatted}`,
+                completionInstruction,
+              ].join('\n\n');
+              vault.assertNoLeaks([scrubbedAssembled.primarySystemPrompt, revUserPayload]);
+
+              const revRehydrator = vault.createStreamingRehydrator();
+              startStreamPass(revRehydrator, 'revising_after_critique', true);
+              const revRes = await this.llmClient.generateText({
+                provider: effectivePrimaryProvider,
+                model: effectivePrimaryModel,
+                systemPrompt: scrubbedAssembled.primarySystemPrompt,
+                userPrompt: revUserPayload,
+                conversationHistory: scrubbedHistory,
+                signal,
+                onChunk: makeChunkHandler(revRehydrator),
+              });
+              flushStreamPass(revRehydrator);
+              recordUsageCall(
+                'revision',
+                revRes.providerUsed || effectivePrimaryProvider,
+                revRes.modelUsed || effectivePrimaryModel,
+                revRes.usage,
+                `${scrubbedAssembled.primarySystemPrompt}\n${revUserPayload}`,
+                revRes.text || ''
+              );
+              const revTrimmed = (revRes.text || '').trim();
+              if (revTrimmed.length > 0) {
+                if (MultiLLMClient.isDraftCutOff(revTrimmed, userPrompt)) {
+                  const completedRev = this.llmClient.completeCutOffLegalDraft({
+                    partialDraft: revTrimmed,
+                    userPrompt,
+                    matter,
+                    docs,
+                    isRevisionPass: true,
+                    objectionsToCure: gateResult.combinedObjections,
+                  });
+                  candidateDraft = completedRev.draftText;
+                  revisedRedlineContent = completedRev.proposedRedlineContent;
+                } else {
+                  candidateDraft = revTrimmed;
+                  revisedRedlineContent = revTrimmed;
+                }
+                revisedRedlineRationale = `Cured ${gateResult.combinedObjections.length} adversarial review objections.`;
+              } else {
+                const reason = 'Revision model returned an empty response.';
+                emit({
+                  phase: 'revising_after_critique',
+                  statusText: `Revision pass failed (${reason}); preserving initial draft with unresolved objections.`,
+                });
+                const baseDraft = MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)
+                  ? this.llmClient.completeCutOffLegalDraft({
+                      partialDraft: candidateDraft,
+                      userPrompt,
+                      matter,
+                      docs,
+                      isRevisionPass: false,
+                    }).draftText
+                  : candidateDraft;
+                const unresolvedSummary = gateResult.combinedObjections
+                  .map(
+                    (o, idx) =>
+                      `${idx + 1}. **Unresolved [${o.category}] (${o.location})**: ${o.requiredFix}`
+                  )
+                  .join('\n');
+                candidateDraft = [
+                  baseDraft,
+                  `---`,
+                  `> **Revision Pass Notice (${effectivePrimaryProvider.toUpperCase()} / ${effectivePrimaryModel})**: Automated revision failed (\`${reason}\`). Your initial draft above was preserved verbatim; the ${gateResult.combinedObjections.length} adversarial review objection(s) below were **not** automatically cured and require review or retry:`,
+                  unresolvedSummary,
+                ].join('\n\n');
+                revisionRoundsCompleted = 0;
+                revisedRedlineContent = undefined;
+              }
+            } catch (revErr) {
+              if (isTurnCancelledError(revErr) || signal?.aborted) {
+                throw new TurnCancelledError();
+              }
+              const rawErrMsg = (revErr as Error)?.message || '';
+              if (/confidentiality|pii engine unavailable|outbound.*guard/i.test(rawErrMsg)) {
+                throw revErr;
+              }
+              const reason = rawErrMsg.replace(/[\r\n]+/g, ' ').trim() || 'Unknown revision error.';
               emit({
                 phase: 'revising_after_critique',
                 statusText: `Revision pass failed (${reason}); preserving initial draft with unresolved objections.`,
@@ -1261,316 +1643,435 @@ export class LegalAgentLoop {
               revisionRoundsCompleted = 0;
               revisedRedlineContent = undefined;
             }
-          } catch (revErr) {
-            const rawErrMsg = (revErr as Error)?.message || '';
-            if (/confidentiality|pii engine unavailable|outbound.*guard/i.test(rawErrMsg)) {
-              throw revErr;
-            }
-            const reason = rawErrMsg.replace(/[\r\n]+/g, ' ').trim() || 'Unknown revision error.';
+          } else {
+            const revisedSim = this.llmClient.generateGroundedLegalDraft({
+              userPrompt,
+              matter,
+              docs,
+              isRevisionPass: true,
+              objectionsToCure: gateResult.combinedObjections,
+              responseStyle: effectiveStyle,
+              taskIntent,
+              conversationHistory: scrubbedHistory,
+            });
+            candidateDraft = revisedSim.draftText;
+            revisedRedlineContent = revisedSim.proposedRedlineContent;
+            revisedRedlineRationale = revisedSim.proposedRedlineRationale;
+          }
+
+          if (revisedRedlineContent) {
+            const restoredRedlineContent = this.privacyRouter.rehydrate(revisedRedlineContent, vault);
+            const redlineCall = await this.toolExecutor.executeTool(
+              matterId,
+              'propose_document_redline',
+              {
+                newContent: restoredRedlineContent,
+                rationaleSummary: revisedRedlineRationale,
+                title: `Post-Adversarial Review Draft (${new Date().toLocaleTimeString()})`,
+              },
+              `${effectivePrimaryModel} (Reviewed by ${advConfig.citationAuditorModel} & ${advConfig.opposingCounselModel})`
+            );
+            toolCalls.push(redlineCall);
             emit({
               phase: 'revising_after_critique',
-              statusText: `Revision pass failed (${reason}); preserving initial draft with unresolved objections.`,
+              statusText: redlineCall.resultSummary,
+              toolCall: redlineCall,
             });
-            const baseDraft = MultiLLMClient.isDraftCutOff(candidateDraft, userPrompt)
-              ? this.llmClient.completeCutOffLegalDraft({
-                  partialDraft: candidateDraft,
-                  userPrompt,
-                  matter,
-                  docs,
-                  isRevisionPass: false,
-                }).draftText
-              : candidateDraft;
-            const unresolvedSummary = gateResult.combinedObjections
-              .map(
-                (o, idx) =>
-                  `${idx + 1}. **Unresolved [${o.category}] (${o.location})**: ${o.requiredFix}`
-              )
-              .join('\n');
-            candidateDraft = [
-              baseDraft,
-              `---`,
-              `> **Revision Pass Notice (${effectivePrimaryProvider.toUpperCase()} / ${effectivePrimaryModel})**: Automated revision failed (\`${reason}\`). Your initial draft above was preserved verbatim; the ${gateResult.combinedObjections.length} adversarial review objection(s) below were **not** automatically cured and require review or retry:`,
-              unresolvedSummary,
-            ].join('\n\n');
-            revisionRoundsCompleted = 0;
-            revisedRedlineContent = undefined;
           }
-        } else {
-          const revisedSim = this.llmClient.generateGroundedLegalDraft({
-            userPrompt,
-            matter,
-            docs,
-            isRevisionPass: true,
-            objectionsToCure: gateResult.combinedObjections,
-          });
-          candidateDraft = revisedSim.draftText;
-          revisedRedlineContent = revisedSim.proposedRedlineContent;
-          revisedRedlineRationale = revisedSim.proposedRedlineRationale;
-        }
-
-        if (revisedRedlineContent) {
-          // Rehydrate proposed redline content for the attorney workspace
-          const restoredRedlineContent = this.privacyRouter.rehydrate(revisedRedlineContent, vault);
-          const redlineCall = await this.toolExecutor.executeTool(
-            matterId,
-            'propose_document_redline',
-            {
-              newContent: restoredRedlineContent,
-              rationaleSummary: revisedRedlineRationale,
-              title: `Post-Adversarial Review Draft (${new Date().toLocaleTimeString()})`,
-            },
-            `${effectivePrimaryModel} (Reviewed by ${advConfig.citationAuditorModel} & ${advConfig.opposingCounselModel})`
-          );
-          toolCalls.push(redlineCall);
-          emit({
-            phase: 'revising_after_critique',
-            statusText: redlineCall.resultSummary,
-            toolCall: redlineCall,
-          });
         }
       }
-    }
 
-    // 6.5 Re-verify citations after automated revision and audit any revised or newly added citations
-    if (revisionRoundsCompleted > 0 && candidateDraft.trim().length > 0) {
-      const postRevVerifyStart = Date.now();
-      const priorByKey = new Map(
-        finalCitationAudit.map((c) => [c.normalizedCitation.toLowerCase(), c])
-      );
-      const safeFinalDraft = vault.scrub(candidateDraft).scrubbedText;
-      const postRevVerify = await this.citationVerifier.verifyDraftCitations(
-        matterId,
-        safeFinalDraft,
-        docs
-      );
-
-      const postRevToolCall: ToolCallRecord = {
-        id: `tc-cit-postrev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        toolName: 'verify_citation_lookup',
-        args: {
-          mode: 'post_revision',
-          extractedCount: postRevVerify.entries.length,
-          usedLiveCourtListener: postRevVerify.usedLiveCourtListener,
-        },
-        resultSummary: `Post-revision: ${postRevVerify.summary}`,
-        rawOutput: postRevVerify.rawOutput,
-        durationMs: Math.max(12, Date.now() - postRevVerifyStart),
-        status: 'completed',
-      };
-      toolCalls.push(postRevToolCall);
-
-      const carriedOverIds = new Set<string>();
-      const mergedPostRevAudit = postRevVerify.entries.map((entry) => {
-        const prior = priorByKey.get(entry.normalizedCitation.toLowerCase());
-        if (
-          prior &&
-          entry.existenceStatus === prior.existenceStatus &&
-          entry.holdingMatch === 'UNVERIFIED' &&
-          prior.holdingMatch !== 'UNVERIFIED' &&
-          prior.draftProposition === entry.draftProposition &&
-          JSON.stringify(prior.draftQuotes || []) === JSON.stringify(entry.draftQuotes || [])
-        ) {
-          carriedOverIds.add(entry.id);
-          return {
-            ...entry,
-            holdingMatch: prior.holdingMatch,
-            matchedOpinionRole: prior.matchedOpinionRole,
-            matchedOpinionAuthor: prior.matchedOpinionAuthor,
-            holdingRationale: prior.holdingRationale,
-            supportingExcerpt: entry.supportingExcerpt || prior.supportingExcerpt,
-          };
-        }
-        return entry;
-      });
-
-      const needsPostRevAudit =
-        advConfig.mode !== 'direct_bypass' &&
-        !isInformational &&
-        mergedPostRevAudit.some(
-          (entry) =>
-            !carriedOverIds.has(entry.id) &&
-            (entry.existenceStatus === 'NOT_FOUND' ||
-              Boolean(entry.caseNameMismatch) ||
-              entry.holdingMatch === 'DISSENT_OR_CONCURRENCE_ONLY' ||
-              entry.holdingMatch === 'MISQUOTED' ||
-              (entry.holdingMatch === 'UNVERIFIED' &&
-                entry.hasFullOpinionText !== false &&
-                (entry.existenceStatus === 'VERIFIED' ||
-                  entry.existenceStatus === 'VERIFIED_LOCAL_CORPUS')))
+      // 6.5 Re-verify citations after automated revision and audit any revised or newly added citations
+      if (revisionRoundsCompleted > 0 && candidateDraft.trim().length > 0) {
+        throwIfAborted();
+        const postRevVerifyStart = Date.now();
+        const priorByKey = new Map(
+          finalCitationAudit.map((c) => [c.normalizedCitation.toLowerCase(), c])
+        );
+        const safeFinalDraft = vault.scrub(candidateDraft).scrubbedText;
+        const postRevVerify = await this.citationVerifier.verifyDraftCitations(
+          matterId,
+          safeFinalDraft,
+          docs,
+          { signal }
         );
 
-      if (needsPostRevAudit) {
-        emit({
-          phase: 'adversarial_review',
-          statusText:
-            'Re-auditing revised and newly added citations for holding alignment...',
-        });
-        const scrubbedPostRevDossier = postRevVerify.dossier
-          ? vault.scrub(postRevVerify.dossier).scrubbedText
-          : '';
-        const scrubbedPostRevTools: ToolCallRecord[] = toolCalls.map((tc) => ({
-          ...tc,
-          args: this.scrubToolArgs(
-            tc.args || {},
-            (val) => vault.scrub(val).scrubbedText
-          ),
-          rawOutput: vault.scrub(tc.rawOutput || '').scrubbedText,
-        }));
-        vault.assertNoLeaks([
-          scrubbedAssembled.citationAuditorSystemPrompt,
-          scrubbedPrompt,
-          safeFinalDraft,
-          ...(scrubbedPostRevDossier ? [scrubbedPostRevDossier] : []),
-          ...scrubbedPostRevTools.map(
-            (tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`
-          ),
-        ]);
+        const postRevToolCall: ToolCallRecord = {
+          id: `tc-cit-postrev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          toolName: 'verify_citation_lookup',
+          args: {
+            mode: 'post_revision',
+            extractedCount: postRevVerify.entries.length,
+            usedLiveCourtListener: postRevVerify.usedLiveCourtListener,
+          },
+          resultSummary: `Post-revision: ${postRevVerify.summary}`,
+          rawOutput: postRevVerify.rawOutput,
+          durationMs: Math.max(12, Date.now() - postRevVerifyStart),
+          status: 'completed',
+        };
+        toolCalls.push(postRevToolCall);
 
-        const postRevGate = await this.adversarialCoordinator.runAdversarialGate({
-          messageId: assistantMessageId,
-          round: 2,
-          userPrompt: scrubbedPrompt,
-          candidateDraft: safeFinalDraft,
-          toolCalls: scrubbedPostRevTools,
-          matter,
-          assembledPrompts: scrubbedAssembled,
-          config: { ...advConfig, mode: 'single_critic' },
-          citationDossier: scrubbedPostRevDossier,
-          citationAudit: mergedPostRevAudit,
-        });
-
-        const mergedById = new Map(mergedPostRevAudit.map((e) => [e.id, e]));
-        finalCitationAudit = postRevGate.updatedCitationAudit.map((entry) => {
-          const carried = carriedOverIds.has(entry.id)
-            ? mergedById.get(entry.id)
-            : undefined;
-          if (carried && entry.holdingMatch === 'UNVERIFIED') {
-            return carried;
+        const carriedOverIds = new Set<string>();
+        const mergedPostRevAudit = postRevVerify.entries.map((entry) => {
+          const prior = priorByKey.get(entry.normalizedCitation.toLowerCase());
+          if (
+            prior &&
+            entry.existenceStatus === prior.existenceStatus &&
+            entry.holdingMatch === 'UNVERIFIED' &&
+            prior.holdingMatch !== 'UNVERIFIED' &&
+            prior.draftProposition === entry.draftProposition &&
+            JSON.stringify(prior.draftQuotes || []) === JSON.stringify(entry.draftQuotes || [])
+          ) {
+            carriedOverIds.add(entry.id);
+            return {
+              ...entry,
+              holdingMatch: prior.holdingMatch,
+              matchedOpinionRole: prior.matchedOpinionRole,
+              matchedOpinionAuthor: prior.matchedOpinionAuthor,
+              holdingRationale: prior.holdingRationale,
+              supportingExcerpt: entry.supportingExcerpt || prior.supportingExcerpt,
+            };
           }
           return entry;
         });
 
-        if (postRevGate.hasReviewerError || postRevGate.combinedObjections.length > 0) {
-          const postRevReviews: AdversarialReviewRecord[] = postRevGate.reviews.map(
-            (rev) => ({
-              ...rev,
-              errorMessage: rev.errorMessage
-                ? this.privacyRouter.rehydrate(rev.errorMessage, vault)
-                : undefined,
-              dissentingConsiderations: this.privacyRouter.rehydrate(
-                rev.dissentingConsiderations || '',
-                vault
-              ),
-              objections: (rev.objections || []).map((obj) => ({
-                ...obj,
-                location: this.privacyRouter.rehydrate(obj.location || '', vault),
-                critique: this.privacyRouter.rehydrate(obj.critique || '', vault),
-                requiredFix: this.privacyRouter.rehydrate(
-                  obj.requiredFix || '',
+        const needsPostRevAudit =
+          advConfig.mode !== 'direct_bypass' &&
+          !isInformational &&
+          mergedPostRevAudit.some(
+            (entry) =>
+              !carriedOverIds.has(entry.id) &&
+              (entry.existenceStatus === 'NOT_FOUND' ||
+                Boolean(entry.caseNameMismatch) ||
+                entry.holdingMatch === 'DISSENT_OR_CONCURRENCE_ONLY' ||
+                entry.holdingMatch === 'MISQUOTED' ||
+                (entry.holdingMatch === 'UNVERIFIED' &&
+                  entry.hasFullOpinionText !== false &&
+                  (entry.existenceStatus === 'VERIFIED' ||
+                    entry.existenceStatus === 'VERIFIED_LOCAL_CORPUS')))
+          );
+
+        if (needsPostRevAudit) {
+          emit({
+            phase: 'adversarial_review',
+            statusText:
+              'Re-auditing revised and newly added citations for holding alignment...',
+          });
+          const scrubbedPostRevDossier = postRevVerify.dossier
+            ? vault.scrub(postRevVerify.dossier).scrubbedText
+            : '';
+          const scrubbedPostRevTools: ToolCallRecord[] = toolCalls.map((tc) => ({
+            ...tc,
+            args: this.scrubToolArgs(
+              tc.args || {},
+              (val) => vault.scrub(val).scrubbedText
+            ),
+            rawOutput: vault.scrub(tc.rawOutput || '').scrubbedText,
+          }));
+          vault.assertNoLeaks([
+            scrubbedAssembled.citationAuditorSystemPrompt,
+            scrubbedPrompt,
+            safeFinalDraft,
+            ...(scrubbedPostRevDossier ? [scrubbedPostRevDossier] : []),
+            ...scrubbedPostRevTools.map(
+              (tc) => `${JSON.stringify(tc.args)}\n${tc.rawOutput}`
+            ),
+          ]);
+
+          const postRevGate = await this.adversarialCoordinator.runAdversarialGate({
+            messageId: assistantMessageId,
+            round: 2,
+            userPrompt: scrubbedPrompt,
+            candidateDraft: safeFinalDraft,
+            toolCalls: scrubbedPostRevTools,
+            matter,
+            assembledPrompts: scrubbedAssembled,
+            config: { ...advConfig, mode: 'single_critic' },
+            citationDossier: scrubbedPostRevDossier,
+            citationAudit: mergedPostRevAudit,
+            signal,
+          });
+          usageCalls.push(...postRevGate.usageCalls);
+
+          const mergedById = new Map(mergedPostRevAudit.map((e) => [e.id, e]));
+          finalCitationAudit = postRevGate.updatedCitationAudit.map((entry) => {
+            const carried = carriedOverIds.has(entry.id)
+              ? mergedById.get(entry.id)
+              : undefined;
+            if (carried && entry.holdingMatch === 'UNVERIFIED') {
+              return carried;
+            }
+            return entry;
+          });
+
+          if (postRevGate.hasReviewerError || postRevGate.combinedObjections.length > 0) {
+            const postRevReviews: AdversarialReviewRecord[] = postRevGate.reviews.map(
+              (rev) => ({
+                ...rev,
+                errorMessage: rev.errorMessage
+                  ? this.privacyRouter.rehydrate(rev.errorMessage, vault)
+                  : undefined,
+                dissentingConsiderations: this.privacyRouter.rehydrate(
+                  rev.dissentingConsiderations || '',
                   vault
                 ),
-              })),
-            })
-          );
-          allReviews.push(...postRevReviews);
-          // Mark revision as uncured when post-revision audit surfaced new unresolved objections
-          if (postRevGate.combinedObjections.length > 0) {
-            revisionRoundsCompleted = 0;
-          }
-        }
-      } else {
-        finalCitationAudit = mergedPostRevAudit;
-      }
-    }
-
-    if ((!shouldRunReview || isInformational) && finalCitationAudit.length > 0) {
-      finalCitationAudit = finalCitationAudit.map((entry) =>
-        entry.holdingMatch === 'UNVERIFIED' &&
-        /pending Citation Auditor/i.test(entry.holdingRationale)
-          ? {
-              ...entry,
-              holdingRationale:
-                'Authority text retrieved; automated Citation Auditor holding review did not run in this mode.',
+                objections: (rev.objections || []).map((obj) => ({
+                  ...obj,
+                  location: this.privacyRouter.rehydrate(obj.location || '', vault),
+                  critique: this.privacyRouter.rehydrate(obj.critique || '', vault),
+                  requiredFix: this.privacyRouter.rehydrate(
+                    obj.requiredFix || '',
+                    vault
+                  ),
+                })),
+              })
+            );
+            allReviews.push(...postRevReviews);
+            if (postRevGate.combinedObjections.length > 0) {
+              revisionRoundsCompleted = 0;
             }
-          : entry
+          }
+        } else {
+          finalCitationAudit = mergedPostRevAudit;
+        }
+      }
+
+      if ((!shouldRunReview || isInformational) && finalCitationAudit.length > 0) {
+        finalCitationAudit = finalCitationAudit.map((entry) =>
+          entry.holdingMatch === 'UNVERIFIED' &&
+          /pending Citation Auditor/i.test(entry.holdingRationale)
+            ? {
+                ...entry,
+                holdingRationale:
+                  'Authority text retrieved; automated Citation Auditor holding review did not run in this mode.',
+              }
+            : entry
+        );
+      }
+
+      // 7. Inbound Re-Hydration: Restore pseudonym tokens locally before presenting to attorney
+      candidateDraft = this.privacyRouter.rehydrate(candidateDraft, vault);
+      const finalInitialDraft =
+        initialDraftBeforeReview !== candidateDraft
+          ? this.privacyRouter.rehydrate(initialDraftBeforeReview, vault)
+          : undefined;
+      const rehydratedCitationAudit = this.rehydrateCitationAuditEntries(
+        finalCitationAudit,
+        vault
       );
-    }
 
-    // 7. Inbound Re-Hydration: Restore pseudonym tokens locally before presenting to attorney
-    candidateDraft = this.privacyRouter.rehydrate(candidateDraft, vault);
-    const finalInitialDraft =
-      initialDraftBeforeReview !== candidateDraft
-        ? this.privacyRouter.rehydrate(initialDraftBeforeReview, vault)
-        : undefined;
-    const rehydratedCitationAudit = this.rehydrateCitationAuditEntries(
-      finalCitationAudit,
-      vault
-    );
+      // Ensure formal work product drafts always record a redline version even when critics approve in Round 1 or in direct_bypass mode
+      // (Never overwrite Work Product with an exhaustive Matter Record search index or fast lookup/summary answer)
+      if (
+        !isInformational &&
+        !isExhaustiveMode &&
+        !primaryCallFailed &&
+        candidateDraft.trim().length > 0 &&
+        !toolCalls.some((tc) => tc.toolName === 'propose_document_redline')
+      ) {
+        const directRedlineCall = await this.toolExecutor.executeTool(
+          matterId,
+          'propose_document_redline',
+          {
+            newContent: candidateDraft,
+            rationaleSummary: `Initial work product draft for instruction: "${userPrompt.slice(0, 80)}"`,
+            title: `Work Product Draft (${new Date().toLocaleTimeString()})`,
+          },
+          effectivePrimaryModel
+        );
+        toolCalls.push(directRedlineCall);
+      }
 
-    // Ensure formal work product drafts always record a redline version even when critics approve in Round 1 or in direct_bypass mode
-    // (Never overwrite Work Product with an exhaustive Matter Record search index)
-    if (
-      !isInformational &&
-      !isExhaustiveMode &&
-      candidateDraft.trim().length > 0 &&
-      !toolCalls.some((tc) => tc.toolName === 'propose_document_redline')
-    ) {
-      const directRedlineCall = await this.toolExecutor.executeTool(
-        matterId,
-        'propose_document_redline',
-        {
-          newContent: candidateDraft,
-          rationaleSummary: `Initial work product draft for instruction: "${userPrompt.slice(0, 80)}"`,
-          title: `Work Product Draft (${new Date().toLocaleTimeString()})`,
-        },
+      const turnUsageMetrics = aggregateUsageCalls(
+        usageCalls,
+        effectivePrimaryProvider,
         effectivePrimaryModel
       );
-      toolCalls.push(directRedlineCall);
+      const nowIso = new Date().toISOString();
+
+      const assistantMessage: LegalMessage = {
+        id: assistantMessageId,
+        matterId,
+        issueId: effectiveIssueId,
+        role: 'assistant',
+        ...(isExhaustiveMode || isFastSinglePass ? { category: 'ADVISORY' as const } : {}),
+        content: candidateDraft,
+        initialDraftBeforeReview: finalInitialDraft,
+        primaryProvider: effectivePrimaryProvider,
+        primaryModel: effectivePrimaryModel,
+        routeTier: selectedTier,
+        routingLogId: decisionLog.id,
+        piiAudit: decisionLog.piiAudit,
+        tokenUsage: turnUsageMetrics,
+        taskIntent,
+        responseStyle: effectiveStyle,
+        reviewModeUsed: advConfig.mode,
+        assembledSystemPromptSnapshot: assembled.primarySystemPrompt,
+        toolCalls,
+        adversarialReviews: allReviews,
+        citationAudit: rehydratedCitationAudit,
+        revisionRoundsCompleted,
+        durationMs: Math.max(1, Date.now() - turnStartTime),
+        createdAt: nowIso,
+      };
+
+      this.db.insertMessage(assistantMessage);
+
+      this.db.insertTurnUsage({
+        id: `usage-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        matterId,
+        issueId: effectiveIssueId,
+        messageId: assistantMessageId,
+        provider: effectivePrimaryProvider,
+        model: effectivePrimaryModel,
+        taskIntent,
+        responseStyle: effectiveStyle,
+        inputTokens: turnUsageMetrics.inputTokens,
+        outputTokens: turnUsageMetrics.outputTokens,
+        cachedTokens: turnUsageMetrics.cachedTokens,
+        totalTokens: turnUsageMetrics.totalTokens,
+        costUSD: turnUsageMetrics.estimatedCostUSD,
+        isEstimated: turnUsageMetrics.isEstimated,
+        callCount: turnUsageMetrics.callCount || usageCalls.length || 1,
+        calls: usageCalls,
+        createdAt: nowIso,
+      });
+
+      decisionLog.actualUsage = turnUsageMetrics;
+      decisionLog.usageCalls = usageCalls;
+      decisionLog.costEstimate = {
+        ...decisionLog.costEstimate,
+        selectedModelCostUSD: turnUsageMetrics.estimatedCostUSD,
+      };
+      this.db.updateRoutingDebugLog(decisionLog);
+
+      const hasIncompleteReview = allReviews.some(
+        (r) =>
+          r.status === 'ERROR' ||
+          r.verdict === 'ERROR' ||
+          r.status === 'SKIPPED' ||
+          r.verdict === 'SKIPPED'
+      );
+      emit({
+        phase: 'completed',
+        statusText: hasIncompleteReview
+          ? 'Legal Agent Turn Complete — Review Incomplete (Auditor Unavailable).'
+          : isFastSinglePass || isExhaustiveMode
+            ? 'Single-Pass Answer Complete — Peer Review available in one click.'
+            : 'Legal Agent Turn & Multi-LLM Adversarial Review Complete.',
+      });
+
+      return {
+        userMessage,
+        assistantMessage,
+      };
+    } catch (err) {
+      if (isTurnCancelledError(err) || signal?.aborted) {
+        if (activeRehydrator) {
+          flushStreamPass(activeRehydrator);
+        }
+        const partial = streamedRehydratedText.trim() || fallbackCompletedDraft.trim();
+        if (!partial) {
+          if (userMessagePersisted) {
+            this.db.deleteMessage(userMessage.id);
+          }
+          emit({
+            phase: 'cancelled',
+            statusText: 'Generation stopped.',
+            detailText: 'empty',
+          });
+          return {
+            userMessage,
+            assistantMessage: {
+              id: assistantMessageId,
+              matterId,
+              issueId: effectiveIssueId,
+              role: 'assistant',
+              category: 'ADVISORY',
+              content: '',
+              wasCancelled: true,
+              taskIntent,
+              responseStyle: effectiveStyle,
+              toolCalls: toolCallsRef,
+              adversarialReviews: [],
+              createdAt: new Date().toISOString(),
+            },
+            cancelled: true,
+            hadPartialOutput: false,
+          };
+        }
+
+        const partialUsage =
+          usageCalls.length > 0
+            ? aggregateUsageCalls(
+                usageCalls,
+                effectivePrimaryProvider,
+                effectivePrimaryModel
+              )
+            : buildEstimatedUsage({
+                provider: effectivePrimaryProvider,
+                model: effectivePrimaryModel,
+                inputText: userPrompt,
+                outputText: partial,
+              });
+        const nowIso = new Date().toISOString();
+        const partialMsg: LegalMessage = {
+          id: assistantMessageId,
+          matterId,
+          issueId: effectiveIssueId,
+          role: 'assistant',
+          category: 'ADVISORY',
+          content: partial,
+          wasCancelled: true,
+          primaryProvider: effectivePrimaryProvider,
+          primaryModel: effectivePrimaryModel,
+          routeTier: selectedTier,
+          routingLogId: decisionLogRef?.id,
+          piiAudit: decisionLogRef?.piiAudit,
+          tokenUsage: partialUsage,
+          taskIntent,
+          responseStyle: effectiveStyle,
+          reviewModeUsed: advConfig.mode,
+          toolCalls: toolCallsRef,
+          adversarialReviews: [],
+          revisionRoundsCompleted: 0,
+          durationMs: Math.max(1, Date.now() - turnStartTime),
+          createdAt: nowIso,
+        };
+        this.db.insertMessage(partialMsg);
+        this.db.insertTurnUsage({
+          id: `usage-cancel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          matterId,
+          issueId: effectiveIssueId,
+          messageId: assistantMessageId,
+          provider: effectivePrimaryProvider,
+          model: effectivePrimaryModel,
+          taskIntent,
+          responseStyle: effectiveStyle,
+          inputTokens: partialUsage.inputTokens,
+          outputTokens: partialUsage.outputTokens,
+          cachedTokens: partialUsage.cachedTokens,
+          totalTokens: partialUsage.totalTokens,
+          costUSD: partialUsage.estimatedCostUSD,
+          isEstimated: true,
+          callCount: Math.max(1, usageCalls.length),
+          calls: usageCalls.length > 0 ? usageCalls : undefined,
+          createdAt: nowIso,
+        });
+        emit({
+          phase: 'cancelled',
+          statusText: 'Generation stopped — partial response preserved.',
+          detailText: 'partial',
+        });
+        return {
+          userMessage,
+          assistantMessage: partialMsg,
+          cancelled: true,
+          hadPartialOutput: true,
+        };
+      }
+      throw err;
     }
-
-    const assistantMessage: LegalMessage = {
-      id: assistantMessageId,
-      matterId,
-      issueId: effectiveIssueId,
-      role: 'assistant',
-      ...(isExhaustiveMode ? { category: 'ADVISORY' as const } : {}),
-      content: candidateDraft,
-      initialDraftBeforeReview: finalInitialDraft,
-      primaryProvider: effectivePrimaryProvider,
-      primaryModel: effectivePrimaryModel,
-      routeTier: selectedTier,
-      routingLogId: decisionLog.id,
-      piiAudit: decisionLog.piiAudit,
-      reviewModeUsed: advConfig.mode,
-      assembledSystemPromptSnapshot: assembled.primarySystemPrompt,
-      toolCalls,
-      adversarialReviews: allReviews,
-      citationAudit: rehydratedCitationAudit,
-      revisionRoundsCompleted,
-      durationMs: Math.max(1, Date.now() - turnStartTime),
-      createdAt: new Date().toISOString(),
-    };
-
-    this.db.insertMessage(assistantMessage);
-
-    const hasIncompleteReview = allReviews.some(
-      (r) =>
-        r.status === 'ERROR' ||
-        r.verdict === 'ERROR' ||
-        r.status === 'SKIPPED' ||
-        r.verdict === 'SKIPPED'
-    );
-    emit({
-      phase: 'completed',
-      statusText: hasIncompleteReview
-        ? 'Legal Agent Turn Complete — Review Incomplete (Auditor Unavailable).'
-        : 'Legal Agent Turn & Multi-LLM Adversarial Review Complete.',
-    });
-
-    return {
-      userMessage,
-      assistantMessage,
-    };
   }
 
   /**
@@ -1580,9 +2081,10 @@ export class LegalAgentLoop {
   async retryMessageReview(params: {
     matterId: string;
     messageId: string;
+    signal?: AbortSignal;
     onProgress?: (event: AgentProgressEvent) => void;
   }): Promise<LegalMessage> {
-    const { matterId, messageId, onProgress } = params;
+    const { matterId, messageId, signal, onProgress } = params;
     const emit = (event: Omit<AgentProgressEvent, 'matterId'>) => {
       onProgress?.({ matterId, ...event });
     };
@@ -1663,7 +2165,8 @@ export class LegalAgentLoop {
     const verification = await this.citationVerifier.verifyDraftCitations(
       matterId,
       safeDraft,
-      docs
+      docs,
+      { signal }
     );
     const scrubbedDossier = verification.dossier
       ? vault.scrub(verification.dossier).scrubbedText
@@ -1722,7 +2225,52 @@ export class LegalAgentLoop {
       config: effectiveConfig,
       citationDossier: scrubbedDossier,
       citationAudit: verification.entries,
+      signal,
     });
+
+    const reviewCalls = gateResult.usageCalls || [];
+    const reviewUsage = aggregateUsageCalls(
+      reviewCalls,
+      effectiveConfig.citationAuditorProvider,
+      effectiveConfig.citationAuditorModel
+    );
+    const mergedUsage = targetMsg.tokenUsage
+      ? {
+          inputTokens: targetMsg.tokenUsage.inputTokens + reviewUsage.inputTokens,
+          outputTokens: targetMsg.tokenUsage.outputTokens + reviewUsage.outputTokens,
+          cachedTokens: targetMsg.tokenUsage.cachedTokens + reviewUsage.cachedTokens,
+          totalTokens: targetMsg.tokenUsage.totalTokens + reviewUsage.totalTokens,
+          estimatedCostUSD: Number(
+            (targetMsg.tokenUsage.estimatedCostUSD + reviewUsage.estimatedCostUSD).toFixed(6)
+          ),
+          isEstimated: targetMsg.tokenUsage.isEstimated || reviewUsage.isEstimated,
+          provider: targetMsg.primaryProvider || effectiveConfig.primaryProvider,
+          model: targetMsg.primaryModel || effectiveConfig.primaryModel,
+          callCount: (targetMsg.tokenUsage.callCount || 1) + (reviewUsage.callCount || 0),
+        }
+      : reviewUsage;
+
+    if (reviewCalls.length > 0) {
+      this.db.insertTurnUsage({
+        id: `usage-review-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        matterId,
+        issueId: targetMsg.issueId,
+        messageId,
+        provider: effectiveConfig.citationAuditorProvider,
+        model: effectiveConfig.citationAuditorModel,
+        taskIntent: targetMsg.taskIntent || 'formal_draft',
+        responseStyle: targetMsg.responseStyle || 'standard',
+        inputTokens: reviewUsage.inputTokens,
+        outputTokens: reviewUsage.outputTokens,
+        cachedTokens: reviewUsage.cachedTokens,
+        totalTokens: reviewUsage.totalTokens,
+        costUSD: reviewUsage.estimatedCostUSD,
+        isEstimated: reviewUsage.isEstimated,
+        callCount: reviewCalls.length,
+        calls: reviewCalls,
+        createdAt: new Date().toISOString(),
+      });
+    }
 
     const rehydratedReviews: AdversarialReviewRecord[] = gateResult.reviews.map(
       (rev) => ({
@@ -1752,6 +2300,7 @@ export class LegalAgentLoop {
       adversarialReviews: rehydratedReviews,
       citationAudit: rehydratedCitationAudit,
       toolCalls: updatedToolCalls,
+      ...(reviewCalls.length > 0 ? { tokenUsage: mergedUsage } : {}),
     });
 
     emit({

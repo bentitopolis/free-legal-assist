@@ -7,8 +7,16 @@ import { LegalDatabase } from '../db/database';
 import { PromptAssembler } from '../agent/PromptAssembler';
 import { LegalAgentLoop } from '../agent/LegalAgentLoop';
 import { AdversarialCoordinator } from '../agent/AdversarialCoordinator';
-import { MultiLLMClient } from '../agent/providers/MultiLLMClient';
+import {
+  MultiLLMClient,
+  TurnCancelledError,
+} from '../agent/providers/MultiLLMClient';
 import { CliAgentDriverManager } from '../agent/providers/CliAgentDriverManager';
+import {
+  aggregateUsageCalls,
+  normalizeProviderUsage,
+} from '../agent/providers/ModelPricing';
+import { buildScopedConversationHistory } from '../agent/ConversationHistoryBuilder';
 import { MatterFolderWatcher } from '../tools/MatterFolderWatcher';
 import { LegalToolExecutor } from '../tools/LegalToolExecutor';
 import {
@@ -1109,6 +1117,9 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     expect(combinedText).toContain('Tracked Changes');
     expect(combinedText).toContain('Search Matter Record');
     expect(combinedText).toContain('Scanned / No Text Layer');
+    expect(combinedText).toContain('Concise');
+    expect(combinedText).toContain('Run Peer Review');
+    expect(combinedText).toContain('Monthly Budget');
 
     expect(combinedText.toLowerCase()).not.toContain('quiet');
     expect(combinedText.toLowerCase()).not.toContain('vertically resizable');
@@ -3193,5 +3204,544 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     } finally {
       fs.rmSync(syncRoot, { recursive: true, force: true });
     }
+  });
+
+  it('passes scoped multi-turn conversation history within a Matter/Case Issue and summarizes older turns within budget (Issue #22)', async () => {
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const now = Date.now();
+    // Create a sibling Case Issue whose turns MUST NOT leak into primary matter history
+    db.insertIssue({
+      id: 'issue-sibling-secret',
+      matterId: matter.id,
+      title: 'Sibling Bail Strategy',
+      practiceArea: 'vt_bail_conditions',
+      status: 'open',
+      createdAt: new Date(now - 5000).toISOString(),
+      updatedAt: new Date(now - 5000).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-primary-1',
+      matterId: matter.id,
+      role: 'user',
+      content: 'Draft an Article 11 motion challenging the exit order at 23:16:42.',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 4000).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-primary-2',
+      matterId: matter.id,
+      role: 'assistant',
+      content: '## Section I\nExit order analysis.\n\n## Section II\nConsole search under State v. Bauder.',
+      category: 'WORK_PRODUCT',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 3000).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-issue-only',
+      matterId: matter.id,
+      issueId: 'issue-sibling-secret',
+      role: 'user',
+      content: 'CONFIDENTIAL_SIBLING_ISSUE_MARKER_XYZ',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 2000).toISOString(),
+    });
+    // Also ensure error cards are excluded from history
+    db.insertMessage({
+      id: 'msg-error-card',
+      matterId: matter.id,
+      role: 'assistant',
+      content: '### Model Call Error — CLAUDE (claude-sonnet-5-5)\n\nFailed.',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 1000).toISOString(),
+    });
+
+    // Primary matter scoping includes primary turns and excludes sibling Case Issue turns;
+    // buildScopedConversationHistory filters out synthetic Model Call Error cards.
+    const primaryMsgs = db.listWorkstreamMessages(matter.id, undefined);
+    const primaryIds = primaryMsgs.map((m) => m.id);
+    expect(primaryIds).toContain('msg-primary-1');
+    expect(primaryIds).toContain('msg-primary-2');
+    expect(primaryIds).not.toContain('msg-issue-only');
+    const primaryHistory = buildScopedConversationHistory(primaryMsgs);
+    expect(primaryHistory.messages.some((m) => m.content.includes('Model Call Error'))).toBe(false);
+
+    // Case Issue scoping includes only that Case Issue
+    const siblingMsgs = db.listWorkstreamMessages(matter.id, 'issue-sibling-secret');
+    expect(siblingMsgs.map((m) => m.id)).toEqual(['msg-issue-only']);
+
+    // Verify forked Case Issue inherits checkpoint history cleanly
+    const forked = db.forkIssue({
+      matterId: matter.id,
+      sourceIssueId: null,
+      title: 'Forked Art. 11 Branch',
+    });
+    const forkedHistory = buildScopedConversationHistory(
+      db.listWorkstreamMessages(matter.id, forked.id)
+    );
+    expect(forkedHistory.hasPriorWorkProduct).toBe(true);
+    expect(forkedHistory.messages.some((m) => m.content.includes('State v. Bauder'))).toBe(true);
+
+    // Verify LegalAgentLoop forwards scoped conversationHistory to generateText and never leaks sibling issue
+    let capturedHistoryText = '';
+    const fakeLlm = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeLlm.hasLiveCredentials = () => true;
+    fakeLlm.generateText = vi.fn(async (req: { conversationHistory?: Array<{ role: string; content: string }> }) => {
+      capturedHistoryText = (req.conversationHistory || []).map((m) => m.content).join('\n');
+      return {
+        text: 'Tightened Section II focusing on State v. Bauder exigency [STATE-BWC-0009].',
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 300,
+          cachedTokens: 400,
+          totalTokens: 1500,
+          estimatedCostUSD: 0.006,
+          isEstimated: false,
+        },
+      };
+    });
+    const loop = new LegalAgentLoop(db, { llmClient: fakeLlm });
+    const turn = await loop.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Tighten section II',
+      overrideReviewMode: 'direct_bypass',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+    });
+    expect(capturedHistoryText).toContain('Exit order analysis');
+    expect(capturedHistoryText).toContain('State v. Bauder');
+    expect(capturedHistoryText).not.toContain('CONFIDENTIAL_SIBLING_ISSUE_MARKER_XYZ');
+    expect(capturedHistoryText).not.toContain('Model Call Error');
+    expect(turn.assistantMessage.taskIntent).toBe('formal_draft');
+    expect(turn.assistantMessage.routeTier).toBe('FRONTIER_REASONING');
+
+    // Sliding token budget summarizes older turns when exceeding maxTokens
+    const manyMessages = Array.from({ length: 12 }, (_, idx) => ({
+      id: `hist-${idx}`,
+      matterId: matter.id,
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `Turn ${idx}: ${'Detailed legal argument text regarding suppression precedent. '.repeat(35)}`,
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now + idx * 1000).toISOString(),
+    }));
+    const windowed = buildScopedConversationHistory(manyMessages, { maxTokens: 1500 });
+    expect(windowed.summarizedEarlierCount).toBeGreaterThan(0);
+    expect(windowed.messages[0].role).toBe('user');
+    expect(windowed.messages[0].content).toContain('[PRIOR WORKSTREAM SUMMARY');
+    expect(windowed.messages[windowed.messages.length - 1].role).toBe('assistant');
+  });
+
+  it('streams SSE chunks and captures real token usage for Anthropic, OpenAI, and Gemini plus CLI NDJSON parsers (Issue #22)', async () => {
+    const client = new MultiLLMClient(db);
+    db.saveProviderCredential({ providerId: 'anthropic', apiKey: 'sk-ant-test' });
+    db.saveProviderCredential({ providerId: 'openai', apiKey: 'sk-oai-test' });
+    db.saveProviderCredential({ providerId: 'gemini', apiKey: 'gm-test' });
+
+    const makeSseResponse = (events: string[]) => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const evt of events) {
+            controller.enqueue(encoder.encode(`${evt}\n\n`));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      // 1. Anthropic SSE streaming + separate cache tokens normalization
+      globalThis.fetch = vi.fn(async () =>
+        makeSseResponse([
+          `data: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 10, output_tokens: 0 } } })}`,
+          `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello ' } })}`,
+          `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Counsel' } })}`,
+          `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 25 } })}`,
+        ])
+      ) as typeof fetch;
+
+      const antChunks: string[] = [];
+      const antRes = await client.generateText({
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => antChunks.push(c),
+      });
+      expect(antChunks).toEqual(['Hello ', 'Counsel']);
+      expect(antRes.text).toBe('Hello Counsel');
+      expect(antRes.usage?.isEstimated).toBe(false);
+      expect(antRes.usage?.inputTokens).toBe(160);
+      expect(antRes.usage?.cachedTokens).toBe(50);
+      expect(antRes.usage?.outputTokens).toBe(25);
+      expect(antRes.usage?.totalTokens).toBe(185);
+
+      // 2. OpenAI SSE streaming + inclusive prompt_tokens normalization
+      globalThis.fetch = vi.fn(async () =>
+        makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Part 1 ' } }] })}`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Part 2' }, finish_reason: 'stop' }] })}`,
+          `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 200, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 80 } } })}`,
+          'data: [DONE]',
+        ])
+      ) as typeof fetch;
+
+      const oaiChunks: string[] = [];
+      const oaiRes = await client.generateText({
+        provider: 'openai',
+        model: 'gpt-6-luna',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => oaiChunks.push(c),
+      });
+      expect(oaiChunks).toEqual(['Part 1 ', 'Part 2']);
+      expect(oaiRes.usage?.isEstimated).toBe(false);
+      expect(oaiRes.usage?.inputTokens).toBe(200);
+      expect(oaiRes.usage?.cachedTokens).toBe(80);
+      expect(oaiRes.usage?.outputTokens).toBe(40);
+      expect(oaiRes.usage?.totalTokens).toBe(240);
+
+      // 3. Gemini SSE streaming + usageMetadata normalization
+      globalThis.fetch = vi.fn(async () =>
+        makeSseResponse([
+          `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Gem ' }] } }] })}`,
+          `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Output' }] } }], usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 50, cachedContentTokenCount: 100 } })}`,
+        ])
+      ) as typeof fetch;
+
+      const gemChunks: string[] = [];
+      const gemRes = await client.generateText({
+        provider: 'gemini',
+        model: 'gemini-4-argon',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => gemChunks.push(c),
+      });
+      expect(gemChunks).toEqual(['Gem ', 'Output']);
+      expect(gemRes.usage?.isEstimated).toBe(false);
+      expect(gemRes.usage?.inputTokens).toBe(300);
+      expect(gemRes.usage?.cachedTokens).toBe(100);
+      expect(gemRes.usage?.outputTokens).toBe(50);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 4. CLI NDJSON parsers
+    const claudeDelta = CliAgentDriverManager.parseClaudeStreamJsonLine(
+      JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Drafting ' } } }),
+      'claude-sonnet-5-5'
+    );
+    expect(claudeDelta.isJsonEvent).toBe(true);
+    expect(claudeDelta.textDelta).toBe('Drafting ');
+
+    const claudeResult = CliAgentDriverManager.parseClaudeStreamJsonLine(
+      JSON.stringify({
+        type: 'result',
+        result: 'Drafting done',
+        total_cost_usd: 0.0123,
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 0 },
+      }),
+      'claude-sonnet-5-5'
+    );
+    expect(claudeResult.fullText).toBe('Drafting done');
+    expect(claudeResult.usage?.estimatedCostUSD).toBe(0.0123);
+    expect(claudeResult.usage?.inputTokens).toBe(130);
+
+    const codexUsage = CliAgentDriverManager.parseCodexJsonLine(
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 100 } }),
+      'gpt-6-luna'
+    );
+    expect(codexUsage.usage?.inputTokens).toBe(500);
+    expect(codexUsage.usage?.cachedTokens).toBe(200);
+    expect(codexUsage.usage?.isEstimated).toBe(false);
+
+    const plainLine = CliAgentDriverManager.parseClaudeStreamJsonLine('plain text fallback', 'claude-sonnet-5-5');
+    expect(plainLine.isJsonEvent).toBe(false);
+    const agyLine = CliAgentDriverManager.parseAgyStreamJsonLine(
+      JSON.stringify({ delta: { text: 'agy chunk' }, usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 10 } }),
+      'gemini-4-argon'
+    );
+    expect(agyLine.textDelta).toBe('agy chunk');
+    expect(agyLine.usage?.totalTokens).toBe(50);
+  });
+
+  it('handles turn cancellation cleanly: rolls back pre-output aborts and preserves partial streamed drafts (Issue #22)', async () => {
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const beforeCount = db.listWorkstreamMessages(matter.id).length;
+
+    // 1. Pre-output cancellation leaves zero orphaned messages
+    const abortEmpty = new AbortController();
+    const fakeEmptyLlm = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeEmptyLlm.hasLiveCredentials = () => true;
+    fakeEmptyLlm.generateText = vi.fn(async (req: { signal?: AbortSignal }) => {
+      abortEmpty.abort();
+      if (req.signal?.aborted) throw new TurnCancelledError();
+      return { text: '', usedLiveApi: true, providerUsed: 'claude-cli', modelUsed: 'claude-sonnet-5-5' };
+    });
+    const loopEmpty = new LegalAgentLoop(db, { llmClient: fakeEmptyLlm });
+    const cancelledEmpty = await loopEmpty.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Draft suppression argument to cancel before output.',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+      signal: abortEmpty.signal,
+    });
+    expect(cancelledEmpty.cancelled).toBe(true);
+    expect(cancelledEmpty.hadPartialOutput).toBe(false);
+    expect(db.listWorkstreamMessages(matter.id).length).toBe(beforeCount);
+
+    // 2. Mid-stream cancellation persists rehydrated partial draft with wasCancelled: true
+    const abortPartial = new AbortController();
+    const emittedChunks: string[] = [];
+    const fakePartialLlm = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakePartialLlm.hasLiveCredentials = () => true;
+    fakePartialLlm.generateText = vi.fn(async (req: { onChunk?: (c: string) => void; signal?: AbortSignal }) => {
+      req.onChunk?.('Partial analysis for [CLIENT_DEFEND');
+      req.onChunk?.('ANT_1] before stop.');
+      abortPartial.abort();
+      throw new TurnCancelledError();
+    });
+    const loopPartial = new LegalAgentLoop(db, { llmClient: fakePartialLlm });
+    const cancelledPartial = await loopPartial.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Draft suppression argument for Marcus Thorne to cancel mid-stream.',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+      signal: abortPartial.signal,
+      onStreamChunk: (evt) => emittedChunks.push(evt.delta),
+    });
+    expect(cancelledPartial.cancelled).toBe(true);
+    expect(cancelledPartial.hadPartialOutput).toBe(true);
+    expect(cancelledPartial.assistantMessage.wasCancelled).toBe(true);
+    expect(cancelledPartial.assistantMessage.content).toContain('Marcus Thorne');
+    expect(cancelledPartial.assistantMessage.content).not.toContain('[CLIENT_DEFENDANT_1]');
+    expect(emittedChunks.join('')).toContain('Marcus Thorne');
+    expect(emittedChunks.join('')).not.toContain('[CLIENT_DEFEND');
+
+    // 3. Real child-process cancellation kills subprocess promptly with TurnCancelledError
+    const procAbort = new AbortController();
+    const startMs = Date.now();
+    const timer = setTimeout(() => procAbort.abort(), 50);
+    try {
+      await expect(
+        (CliAgentDriverManager as any).spawnWithStdin(
+          process.execPath,
+          ['-e', 'setTimeout(() => {}, 10000)'],
+          '',
+          process.env,
+          undefined,
+          10000,
+          { signal: procAbort.signal }
+        )
+      ).rejects.toThrow(TurnCancelledError);
+      expect(Date.now() - startMs).toBeLessThan(2000);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  it('triages lookup/extract and summarize/advisory prompts to fast single-pass turns with one-click Peer Review escalation and concise style directive (Issue #22)', async () => {
+    expect(MultiLLMClient.classifyTaskIntent('Find all dates mentioning the ankle injury')).toBe('lookup_extract');
+    expect(MultiLLMClient.classifyTaskIntent('List all references to bank statements in Exhibit A')).toBe('lookup_extract');
+    expect(MultiLLMClient.classifyTaskIntent('Summarize Exhibit 3 in 5 bullets')).toBe('summarize_advisory');
+    expect(MultiLLMClient.classifyTaskIntent('Draft a Motion to Suppress under Article 11')).toBe('formal_draft');
+    expect(MultiLLMClient.classifyTaskIntent('Tighten section II', { hasPriorWorkProduct: true })).toBe('formal_draft');
+    expect(MultiLLMClient.classifyTaskIntent('Remove the second count')).toBe('formal_draft');
+
+    // PromptAssembler injects style directives
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const settings = db.getSystemPromptSettings();
+    const concisePrompt = PromptAssembler.assembleForMatter(settings, matter, undefined, {
+      responseStyle: 'concise',
+      taskIntent: 'lookup_extract',
+    }).primarySystemPrompt;
+    expect(concisePrompt).toContain('Concise Mode');
+    expect(concisePrompt).toContain('Task Shape Guidance');
+
+    const compPrompt = PromptAssembler.assembleForMatter(settings, matter, undefined, {
+      responseStyle: 'comprehensive',
+      taskIntent: 'formal_draft',
+    }).primarySystemPrompt;
+    expect(compPrompt).toContain('Comprehensive Filing Mode');
+
+    // Live single-pass lookup executes ONLY 1 LLM call even in multi_llm_default mode and does not overwrite Work Product
+    let primaryCallCount = 0;
+    const versionsBefore = db.listDocumentVersions(matter.id).length;
+    const fakeLlm = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeLlm.hasLiveCredentials = () => true;
+    fakeLlm.generateText = vi.fn(async () => {
+      primaryCallCount++;
+      return {
+        text: '- **Affidavit** [STATE-0003]: No reference to bank statements.',
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+        usage: {
+          inputTokens: 400,
+          outputTokens: 60,
+          cachedTokens: 0,
+          totalTokens: 460,
+          estimatedCostUSD: 0.0021,
+          isEstimated: false,
+        },
+      };
+    });
+
+    const loop = new LegalAgentLoop(db, { llmClient: fakeLlm });
+    const lookupTurn = await loop.runTurn({
+      matterId: matter.id,
+      userPrompt: 'List all references to bank statements in Exhibit A',
+      responseStyle: 'concise',
+      overrideReviewMode: 'multi_llm_default',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+    });
+    expect(primaryCallCount).toBe(1);
+    expect(lookupTurn.assistantMessage.adversarialReviews).toHaveLength(0);
+    expect(lookupTurn.assistantMessage.category).toBe('ADVISORY');
+    expect(lookupTurn.assistantMessage.taskIntent).toBe('lookup_extract');
+    expect(lookupTurn.assistantMessage.responseStyle).toBe('concise');
+    expect(db.listDocumentVersions(matter.id).length).toBe(versionsBefore);
+
+    // On-demand retryMessageReview escalates that single-pass answer to Peer Review
+    const escalated = await loop.retryMessageReview({
+      matterId: matter.id,
+      messageId: lookupTurn.assistantMessage.id,
+    });
+    expect(escalated.adversarialReviews.length).toBeGreaterThan(0);
+  });
+
+  it('normalizes token pricing, persists monthly/matter spend ledger across matter deletion, and triggers monthly budget alerts (Issue #22)', () => {
+    const ant = normalizeProviderUsage({
+      provider: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      convention: 'anthropic',
+      rawInputTokens: 1000,
+      cacheReadTokens: 2000,
+      cacheCreationTokens: 500,
+      rawOutputTokens: 1000,
+    });
+    expect(ant.inputTokens).toBe(3500);
+    expect(ant.cachedTokens).toBe(2000);
+    expect(ant.totalTokens).toBe(4500);
+    expect(ant.isEstimated).toBe(false);
+
+    const oai = normalizeProviderUsage({
+      provider: 'openai',
+      model: 'gpt-6-luna',
+      convention: 'openai',
+      rawInputTokens: 3500,
+      cacheReadTokens: 2000,
+      rawOutputTokens: 1000,
+    });
+    expect(oai.inputTokens).toBe(3500);
+    expect(oai.cachedTokens).toBe(2000);
+    expect(oai.totalTokens).toBe(4500);
+
+    const agg = aggregateUsageCalls(
+      [
+        {
+          role: 'primary',
+          provider: 'claude-cli',
+          model: 'claude-sonnet-5-5',
+          inputTokens: 1000,
+          outputTokens: 200,
+          cachedTokens: 0,
+          costUSD: 0.006,
+          isEstimated: false,
+        },
+        {
+          role: 'citation_auditor',
+          provider: 'codex-cli',
+          model: 'gpt-6-luna',
+          inputTokens: 800,
+          outputTokens: 150,
+          cachedTokens: 0,
+          costUSD: 0.0035,
+          isEstimated: true,
+        },
+      ],
+      'claude-cli',
+      'claude-sonnet-5-5'
+    );
+    expect(agg.totalTokens).toBe(2150);
+    expect(agg.isEstimated).toBe(true);
+    expect(agg.callCount).toBe(2);
+
+    const now = new Date('2027-01-15T12:00:00Z');
+    db.savePrivacyRoutingSettings({ monthlyBudgetUSD: 5 });
+    db.insertTurnUsage({
+      id: 'usage-m1-jan',
+      matterId: 'matter-vt-state-v-thorne',
+      provider: 'claude-cli',
+      model: 'claude-sonnet-5-5',
+      taskIntent: 'formal_draft',
+      responseStyle: 'standard',
+      inputTokens: 10000,
+      outputTokens: 5000,
+      cachedTokens: 1000,
+      totalTokens: 15000,
+      costUSD: 3.25,
+      isEstimated: false,
+      callCount: 3,
+      createdAt: '2027-01-10T10:00:00Z',
+    });
+    db.insertTurnUsage({
+      id: 'usage-m2-jan',
+      matterId: 'matter-apex-meridian',
+      provider: 'codex-cli',
+      model: 'gpt-6-luna',
+      taskIntent: 'summarize_advisory',
+      responseStyle: 'concise',
+      inputTokens: 4000,
+      outputTokens: 1000,
+      cachedTokens: 0,
+      totalTokens: 5000,
+      costUSD: 2.1,
+      isEstimated: true,
+      callCount: 1,
+      createdAt: '2027-01-12T10:00:00Z',
+    });
+    db.insertTurnUsage({
+      id: 'usage-prev-month',
+      matterId: 'matter-vt-state-v-thorne',
+      provider: 'claude-cli',
+      model: 'claude-sonnet-5-5',
+      taskIntent: 'formal_draft',
+      responseStyle: 'standard',
+      inputTokens: 5000,
+      outputTokens: 1000,
+      cachedTokens: 0,
+      totalTokens: 6000,
+      costUSD: 10,
+      isEstimated: false,
+      callCount: 2,
+      createdAt: '2026-12-15T10:00:00Z',
+    });
+
+    const summary = db.getUsageSpendSummary('matter-vt-state-v-thorne', now);
+    expect(summary.currentMonthKey).toBe('2027-01');
+    expect(summary.monthCostUSD).toBeCloseTo(5.35, 4);
+    expect(summary.monthHasEstimated).toBe(true);
+    expect(summary.matterCostUSD).toBeCloseTo(13.25, 4);
+    expect(summary.budgetAlertTriggered).toBe(true);
+    expect(summary.budgetPercentUsed).toBeCloseTo(107, 1);
+
+    // Deleting a matter MUST preserve monthly spend ledger
+    db.deleteMatter('matter-apex-meridian');
+    const summaryAfterDelete = db.getUsageSpendSummary('matter-vt-state-v-thorne', now);
+    expect(summaryAfterDelete.monthCostUSD).toBeCloseTo(5.35, 4);
   });
 });

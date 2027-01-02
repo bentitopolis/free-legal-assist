@@ -25,6 +25,7 @@ import {
   PiiRedactedEntry,
   PrivacyRoutingSettings,
   RoutingDecisionLog,
+  UsageSpendSummary,
 } from '../../shared/types';
 
 export function resolveAttorneyRedactedEntries(
@@ -285,6 +286,7 @@ interface RoutingDebugDrawerProps {
   settings: PrivacyRoutingSettings;
   recentLogs: RoutingDecisionLog[];
   ancillaryRegistry?: AncillaryModelRegistryState;
+  usageSummary?: UsageSpendSummary;
   onClearLogs: () => Promise<void>;
   onExportLogs: () => Promise<void>;
   onSaveSettings: (updated: Partial<PrivacyRoutingSettings>) => Promise<void>;
@@ -304,6 +306,7 @@ export const RoutingDebugDrawer: React.FC<RoutingDebugDrawerProps> = ({
   settings,
   recentLogs,
   ancillaryRegistry,
+  usageSummary,
   onClearLogs,
   onExportLogs,
   onSaveSettings,
@@ -452,6 +455,113 @@ export const RoutingDebugDrawer: React.FC<RoutingDebugDrawerProps> = ({
       )}
 
       {/* Drawer Content */}
+      {usageSummary && (
+        <div className="px-4 py-2 bg-slate-900/75 border-b border-slate-800 grid grid-cols-3 gap-3 text-[11px] shrink-0">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div>
+              <div className="text-[9.5px] uppercase tracking-wider text-slate-500 font-semibold">
+                This Turn
+              </div>
+              <div className="text-slate-200 font-medium">
+                {activeLog?.actualUsage ? (
+                  <>
+                    {activeLog.actualUsage.isEstimated ? '~' : ''}
+                    {activeLog.actualUsage.totalTokens.toLocaleString()} tok •{' '}
+                    {activeLog.actualUsage.isEstimated ? 'Est. ' : ''}$
+                    {activeLog.actualUsage.estimatedCostUSD.toFixed(4)}
+                  </>
+                ) : usageSummary.latestTurn ? (
+                  <>
+                    {usageSummary.latestTurn.isEstimated ? '~' : ''}
+                    {usageSummary.latestTurn.totalTokens.toLocaleString()} tok •{' '}
+                    {usageSummary.latestTurn.isEstimated ? 'Est. ' : ''}$
+                    {usageSummary.latestTurn.costUSD.toFixed(4)}
+                  </>
+                ) : (
+                  <span className="text-slate-500">No turns yet</span>
+                )}
+              </div>
+            </div>
+            {(activeLog?.actualUsage || usageSummary.latestTurn) && (
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${
+                  (activeLog?.actualUsage?.isEstimated ??
+                    usageSummary.latestTurn?.isEstimated)
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                }`}
+              >
+                {(activeLog?.actualUsage?.isEstimated ??
+                  usageSummary.latestTurn?.isEstimated)
+                  ? 'Estimated'
+                  : 'Actual'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div>
+              <div className="text-[9.5px] uppercase tracking-wider text-slate-500 font-semibold">
+                This Matter ({usageSummary.matterTurnCount} turn
+                {usageSummary.matterTurnCount === 1 ? '' : 's'})
+              </div>
+              <div className="text-slate-200 font-medium">
+                {usageSummary.matterHasEstimated ? '~' : ''}
+                {(
+                  usageSummary.matterInputTokens + usageSummary.matterOutputTokens
+                ).toLocaleString()}{' '}
+                tok • {usageSummary.matterHasEstimated ? 'Est. ' : ''}$
+                {usageSummary.matterCostUSD.toFixed(4)}
+              </div>
+            </div>
+            {usageSummary.matterHasEstimated && (
+              <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                Est.
+              </span>
+            )}
+          </div>
+
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[9.5px] uppercase tracking-wider text-slate-500 font-semibold">
+                {usageSummary.currentMonthKey} Spend
+              </div>
+              <div
+                className={`font-medium ${
+                  usageSummary.budgetAlertTriggered
+                    ? 'text-rose-300'
+                    : (usageSummary.budgetPercentUsed ?? 0) >= 80
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                }`}
+              >
+                {usageSummary.monthHasEstimated ? 'Est. ' : ''}$
+                {usageSummary.monthCostUSD.toFixed(4)}
+                {usageSummary.monthlyBudgetUSD !== null
+                  ? ` / $${usageSummary.monthlyBudgetUSD.toFixed(2)}`
+                  : ''}
+              </div>
+            </div>
+            {usageSummary.monthlyBudgetUSD !== null && (
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    usageSummary.budgetAlertTriggered
+                      ? 'bg-rose-400'
+                      : (usageSummary.budgetPercentUsed ?? 0) >= 80
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
+                  }`}
+                  style={{
+                    width: `${Math.min(100, Math.round(usageSummary.budgetPercentUsed ?? 0))}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-1 min-h-0 divide-x divide-slate-800">
         {/* Left: Log History List */}
         <div className="w-80 flex flex-col bg-slate-950/70 shrink-0">
@@ -558,13 +668,76 @@ export const RoutingDebugDrawer: React.FC<RoutingDebugDrawerProps> = ({
 
               <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
                 <div className="text-[10px] uppercase font-semibold text-slate-500">
-                  API Cost Savings
+                  {activeLog.actualUsage
+                    ? activeLog.actualUsage.isEstimated
+                      ? 'Turn Spend (Estimated)'
+                      : 'Turn Spend (Actual)'
+                    : 'API Cost Savings'}
                 </div>
                 <div className="text-xs font-semibold text-emerald-400 mt-1">
-                  ${activeLog.costEstimate.estimatedSavingsUSD.toFixed(4)}
+                  {activeLog.actualUsage ? (
+                    <span>
+                      ${activeLog.actualUsage.estimatedCostUSD.toFixed(4)} (
+                      {activeLog.actualUsage.totalTokens.toLocaleString()} tok)
+                    </span>
+                  ) : (
+                    <span>${activeLog.costEstimate.estimatedSavingsUSD.toFixed(4)}</span>
+                  )}
                 </div>
               </div>
             </div>
+
+            {activeLog.usageCalls && activeLog.usageCalls.length > 0 && (
+              <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-300">
+                  <span>Token & Spend Breakdown ({activeLog.usageCalls.length} model call{activeLog.usageCalls.length === 1 ? '' : 's'})</span>
+                  {activeLog.actualUsage && (
+                    <span className="text-[10px] font-normal text-slate-400">
+                      In: {activeLog.actualUsage.inputTokens.toLocaleString()}
+                      {activeLog.actualUsage.cachedTokens > 0
+                        ? ` (${activeLog.actualUsage.cachedTokens.toLocaleString()} cached)`
+                        : ''}{' '}
+                      • Out: {activeLog.actualUsage.outputTokens.toLocaleString()}
+                    </span>
+                  )}
+                </div>
+                <div className="overflow-x-auto rounded border border-slate-800 bg-slate-900/60">
+                  <table className="w-full text-left border-collapse text-[10.5px]">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-slate-400 uppercase text-[9.5px]">
+                        <th className="px-2 py-1 font-semibold">Step</th>
+                        <th className="px-2 py-1 font-semibold">Model</th>
+                        <th className="px-2 py-1 font-semibold text-right">In / Cached</th>
+                        <th className="px-2 py-1 font-semibold text-right">Out</th>
+                        <th className="px-2 py-1 font-semibold text-right">Cost</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {activeLog.usageCalls.map((c, idx) => (
+                        <tr key={`${c.role}-${idx}`}>
+                          <td className="px-2 py-1 text-slate-300 capitalize">
+                            {c.role.replace(/_/g, ' ')}
+                          </td>
+                          <td className="px-2 py-1 font-mono text-slate-400 truncate max-w-[140px]">
+                            {c.model}
+                          </td>
+                          <td className="px-2 py-1 text-right text-slate-300">
+                            {c.inputTokens.toLocaleString()}
+                            {c.cachedTokens > 0 ? ` (${c.cachedTokens.toLocaleString()})` : ''}
+                          </td>
+                          <td className="px-2 py-1 text-right text-slate-300">
+                            {c.outputTokens.toLocaleString()}
+                          </td>
+                          <td className="px-2 py-1 text-right text-emerald-300">
+                            {c.isEstimated ? 'Est. ' : ''}${c.costUSD.toFixed(4)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {/* Confidential Information Held Locally Table (Placed first so it is immediately visible) */}
             <div className="p-3 rounded-lg bg-slate-950/80 border border-emerald-500/25 space-y-2">

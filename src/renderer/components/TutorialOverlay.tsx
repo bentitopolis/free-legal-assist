@@ -219,6 +219,12 @@ export const TOUR_STEPS: TourStep[] = [
         cardPlacement: 'top-left',
       },
       {
+        text: 'Response Style, Live Streaming & Stop: Pick Concise, Standard, or Comprehensive Filing to control length and structure. Follow-up prompts automatically retain prior context in the active Matter or Case Issue, answers stream live as they draft, and clicking Stop ends generation anytime.',
+        targetSelector: '#tour-response-style-selector',
+        openDialog: 'none',
+        cardPlacement: 'top-left',
+      },
+      {
         text: 'Search Matter Record: Toggle exhaustive record search to scan every indexed page across 1,000+ page productions with zero missed hits, while normal turns stay fast within your configured token budget.',
         targetSelector: '#tour-search-record-btn',
         openDialog: 'none',
@@ -244,7 +250,7 @@ export const TOUR_STEPS: TourStep[] = [
     icon: <Gavel className="w-5 h-5 text-amber-400" />,
     points: [
       {
-        text: 'Parallel Second-Chair Review: Before finalizing a response, two independent critics review the initial draft—the Citation & Record Auditor verifies Bates pinpoints and authorities, while Opposing Counsel challenges weak inferences and procedural gaps.',
+        text: 'Parallel Second-Chair Review: Formal drafts are reviewed automatically by two independent critics—the Citation & Record Auditor verifies Bates pinpoints and authorities, while Opposing Counsel challenges weak inferences and procedural gaps. Quick lookups and summaries return fast single-pass answers with one-click Run Peer Review whenever you want full review.',
         targetSelector: '#tour-review-gate',
         openDialog: 'none',
         cardPlacement: 'bottom-right',
@@ -331,7 +337,7 @@ export const TOUR_STEPS: TourStep[] = [
         cardPlacement: 'bottom-corner-right',
       },
       {
-        text: 'Privacy & Routing Policies: Choose between Dynamic Smart Routing (local complexity triage) and Force Frontier Reasoning, with built-in on-device PII redaction and an optional Pre-Dispatch Review Gate.',
+        text: 'Privacy, Routing & Monthly Budget: Choose between Dynamic Smart Routing (local complexity triage) and Force Frontier Reasoning, review actual versus estimated token usage and spend per turn, matter, and month, set an optional Monthly Budget alert, and enable the optional Pre-Dispatch Review Gate.',
         targetSelector: '#tour-settings-privacy-panel',
         openDialog: 'settings',
         settingsTab: 'privacy_routing',

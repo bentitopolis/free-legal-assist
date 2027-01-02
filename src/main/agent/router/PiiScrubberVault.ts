@@ -244,10 +244,14 @@ export class PiiScrubberVault {
       return replaceWithShield(`[${alias}-${num}]`);
     });
 
-    // 1b. Also alias any unbracketed occurrences of already-known custom Bates prefixes (e.g. "Bates Range: VANCE-0014")
+    // 1b. Also alias any unbracketed or multi-field pinpoint chip occurrences of already-known custom Bates prefixes
+    // (e.g. "Bates Range: VANCE-0014" or "[WIRE-0001 · Page 1 · ¶¶ 1]") matching assertNoLeaks.
     for (const [prefix, alias] of this.batesPrefixToAlias.entries()) {
       if (this.isAllowlisted(prefix)) continue;
-      const bareBatesRe = new RegExp(`(?<![A-Za-z0-9_\\[])${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(\\d{3,6})(?![A-Za-z0-9])`, 'g');
+      const bareBatesRe = new RegExp(
+        `(?<![A-Za-z0-9])${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(\\d{3,6})(?![A-Za-z0-9])`,
+        'gi'
+      );
       processed = processed.replace(bareBatesRe, (_m, num: string) =>
         replaceWithShield(`${alias}-${num}`)
       );
@@ -656,12 +660,17 @@ export class PiiScrubberVault {
     return entries;
   }
 
+  public createStreamingRehydrator(): StreamingPiiRehydrator {
+    return new StreamingPiiRehydrator(this);
+  }
+
   public buildCombinedAudit(
     scrubbedPrompt: string,
     scrubbedCorpus: string,
-    scrubbedSystemPrompt?: string
+    scrubbedSystemPrompt?: string,
+    scrubbedHistory?: string
   ): PiiMaskingAudit {
-    const combinedScrubbed = `${scrubbedPrompt || ''}\n${scrubbedCorpus || ''}\n${scrubbedSystemPrompt || ''}`;
+    const combinedScrubbed = `${scrubbedPrompt || ''}\n${scrubbedCorpus || ''}\n${scrubbedSystemPrompt || ''}\n${scrubbedHistory || ''}`;
     const redactedEntries = this.collectActiveEntries(combinedScrubbed);
     const activeCategories: Record<string, number> = {};
     for (const entry of redactedEntries) {
@@ -851,5 +860,36 @@ export class PiiScrubberVault {
         }
       }
     }
+  }
+}
+
+/**
+ * Buffers only a trailing incomplete placeholder token (e.g., `[CLIENT_DEFEND` or `[BATES_1-00`)
+ * across streamed chunks so raw pseudonym tags never flicker in the UI.
+ */
+export class StreamingPiiRehydrator {
+  private buffer = '';
+
+  constructor(private vault: PiiScrubberVault) {}
+
+  public push(rawChunk: string): string {
+    if (!rawChunk) return '';
+    this.buffer += rawChunk;
+    const match = /\[[A-Za-z0-9_-]{0,48}$/.exec(this.buffer);
+    if (match) {
+      const safePrefix = this.buffer.slice(0, match.index);
+      this.buffer = this.buffer.slice(match.index);
+      return safePrefix ? this.vault.rehydrate(safePrefix) : '';
+    }
+    const toEmit = this.buffer;
+    this.buffer = '';
+    return this.vault.rehydrate(toEmit);
+  }
+
+  public flush(): string {
+    if (!this.buffer) return '';
+    const remaining = this.buffer;
+    this.buffer = '';
+    return this.vault.rehydrate(remaining);
   }
 }

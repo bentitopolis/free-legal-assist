@@ -3,6 +3,7 @@ import {
   AdversarialReviewMode,
   AgentProgressEvent,
   AgentSetupTerminalEvent,
+  AgentStreamChunkEvent,
   AncillaryCheckerRole,
   AncillaryModelRegistryState,
   AppBootstrapState,
@@ -23,6 +24,7 @@ import {
   PractitionerProfileId,
   PreDispatchReviewPayload,
   PrivacyRoutingSettings,
+  ResponseStylePreset,
   RoutingDecisionLog,
   ScannedPdfExtractionResult,
   SystemPromptSettings,
@@ -63,6 +65,7 @@ declare global {
         issueId?: string;
         userPrompt: string;
         searchMatterRecord?: boolean;
+        responseStyle?: ResponseStylePreset;
         overrideReviewMode?: AdversarialReviewMode;
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
@@ -70,16 +73,22 @@ declare global {
         extraConfidentialEntities?: MatterConfidentialEntity[];
       }): Promise<PreDispatchReviewPayload>;
       runTurn(payload: {
+        turnId?: string;
         matterId: string;
         issueId?: string;
         userPrompt: string;
         searchMatterRecord?: boolean;
+        responseStyle?: ResponseStylePreset;
         overrideReviewMode?: AdversarialReviewMode;
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
         overridePrimaryModel?: string;
         extraConfidentialEntities?: MatterConfidentialEntity[];
       }): Promise<AppBootstrapState>;
+      cancelTurn?(payload?: {
+        turnId?: string;
+        matterId?: string;
+      }): Promise<{ cancelled: boolean }>;
       scanMatterRoster(payload: { matterId: string }): Promise<AppBootstrapState>;
       retryMessageReview?(payload: {
         matterId: string;
@@ -287,6 +296,7 @@ declare global {
       openReleaseNotesUrl(payload: { url: string }): Promise<boolean>;
       onUpdateState(callback: (state: DesktopUpdateState) => void): () => void;
       onAgentProgress(callback: (event: AgentProgressEvent) => void): () => void;
+      onAgentStreamChunk?(callback: (event: AgentStreamChunkEvent) => void): () => void;
       onAgentSetupTerminal(
         callback: (event: AgentSetupTerminalEvent) => void
       ): () => void;
@@ -363,6 +373,7 @@ export const ipcBridge = {
     issueId?: string;
     userPrompt: string;
     searchMatterRecord?: boolean;
+    responseStyle?: ResponseStylePreset;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
@@ -395,10 +406,12 @@ export const ipcBridge = {
   },
 
   async runTurn(payload: {
+    turnId?: string;
     matterId: string;
     issueId?: string;
     userPrompt: string;
     searchMatterRecord?: boolean;
+    responseStyle?: ResponseStylePreset;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
@@ -406,6 +419,16 @@ export const ipcBridge = {
     extraConfidentialEntities?: MatterConfidentialEntity[];
   }): Promise<AppBootstrapState> {
     return window.lexharness!.runTurn(payload);
+  },
+
+  async cancelTurn(payload?: {
+    turnId?: string;
+    matterId?: string;
+  }): Promise<{ cancelled: boolean }> {
+    if (window.lexharness?.cancelTurn) {
+      return window.lexharness.cancelTurn(payload);
+    }
+    return { cancelled: false };
   },
 
   async scanMatterRoster(matterId: string): Promise<AppBootstrapState> {
@@ -808,6 +831,13 @@ export const ipcBridge = {
   onAgentProgress(callback: (event: AgentProgressEvent) => void): () => void {
     if (window.lexharness) {
       return window.lexharness.onAgentProgress(callback);
+    }
+    return () => {};
+  },
+
+  onAgentStreamChunk(callback: (event: AgentStreamChunkEvent) => void): () => void {
+    if (window.lexharness?.onAgentStreamChunk) {
+      return window.lexharness.onAgentStreamChunk(callback);
     }
     return () => {};
   },

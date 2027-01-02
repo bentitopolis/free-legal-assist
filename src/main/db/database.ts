@@ -31,11 +31,17 @@ import {
   ProviderConfig,
   ProviderDriverKind,
   ProviderEnvironmentVariable,
+  ResponseStylePreset,
   RouteTier,
   RoutingDecisionLog,
   SystemPromptSettings,
+  TaskIntentClass,
+  TokenUsageMetrics,
   ToolCallRecord,
+  TurnUsageRecord,
   UpdateMatterPayload,
+  UsageCallBreakdown,
+  UsageSpendSummary,
 } from '../../shared/types';
 import {
   chunkDocumentPages,
@@ -380,8 +386,38 @@ export class LegalDatabase {
         route_tier TEXT,
         routing_log_id TEXT,
         pii_audit_json TEXT,
+        token_usage_json TEXT,
+        task_intent TEXT,
+        response_style TEXT,
+        was_cancelled INTEGER DEFAULT 0,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS turn_usage_ledger (
+        id TEXT PRIMARY KEY,
+        matter_id TEXT NOT NULL,
+        issue_id TEXT,
+        message_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        task_intent TEXT NOT NULL,
+        response_style TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        is_estimated INTEGER NOT NULL DEFAULT 0,
+        call_count INTEGER NOT NULL DEFAULT 1,
+        calls_json TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_turn_usage_matter_created
+        ON turn_usage_ledger (matter_id, created_at);
+
+      CREATE INDEX IF NOT EXISTS idx_turn_usage_created
+        ON turn_usage_ledger (created_at);
 
       CREATE TABLE IF NOT EXISTS citation_cache (
         cache_key TEXT PRIMARY KEY,
@@ -519,6 +555,18 @@ export class LegalDatabase {
       }
       if (!refreshedCols.includes('citation_audit_json')) {
         this.db.run('ALTER TABLE messages ADD COLUMN citation_audit_json TEXT;');
+      }
+      if (!refreshedCols.includes('token_usage_json')) {
+        this.db.run('ALTER TABLE messages ADD COLUMN token_usage_json TEXT;');
+      }
+      if (!refreshedCols.includes('task_intent')) {
+        this.db.run('ALTER TABLE messages ADD COLUMN task_intent TEXT;');
+      }
+      if (!refreshedCols.includes('response_style')) {
+        this.db.run('ALTER TABLE messages ADD COLUMN response_style TEXT;');
+      }
+      if (!refreshedCols.includes('was_cancelled')) {
+        this.db.run('ALTER TABLE messages ADD COLUMN was_cancelled INTEGER DEFAULT 0;');
       }
 
       const mattersInfo = this.db.exec('PRAGMA table_info(matters)');
@@ -2040,74 +2088,7 @@ export class LegalDatabase {
   }
 
   // --- Matter Analysis Messages ---
-  listMessages(matterId: string, issueId?: string | null): LegalMessage[] {
-    const stmt = issueId
-      ? this.db.prepare(
-          'SELECT * FROM messages WHERE matter_id = ? AND issue_id = ? ORDER BY created_at ASC'
-        )
-      : this.db.prepare(
-          'SELECT * FROM messages WHERE matter_id = ? ORDER BY created_at ASC'
-        );
-    stmt.bind(issueId ? [matterId, issueId] : [matterId]);
-    const messages: LegalMessage[] = [];
-    while (stmt.step()) {
-      const r = stmt.getAsObject() as Record<string, unknown>;
-      const rawContent = String(r.content ?? '');
-      const initialDraft = r.initial_draft_before_review
-        ? String(r.initial_draft_before_review)
-        : undefined;
-      const effectiveContent =
-        r.role === 'assistant' && !rawContent.trim() && initialDraft
-          ? initialDraft
-          : rawContent;
-      messages.push({
-        id: String(r.id),
-        matterId: String(r.matter_id),
-        issueId: r.issue_id ? String(r.issue_id) : undefined,
-        role: r.role as 'user' | 'assistant',
-        content: effectiveContent,
-        category: (r.category ? String(r.category) : undefined) as LegalMessage['category'],
-        isEditedByAttorney: Boolean(r.is_edited),
-        initialDraftBeforeReview: initialDraft,
-        primaryProvider: r.primary_provider
-          ? (String(r.primary_provider) as LLMProviderId)
-          : undefined,
-        primaryModel: r.primary_model ? String(r.primary_model) : undefined,
-        reviewModeUsed: r.review_mode_used
-          ? (String(r.review_mode_used) as LegalMessage['reviewModeUsed'])
-          : undefined,
-        assembledSystemPromptSnapshot: r.assembled_system_prompt_snapshot
-          ? String(r.assembled_system_prompt_snapshot)
-          : undefined,
-        toolCalls: JSON.parse(String(r.tool_calls_json || '[]')),
-        adversarialReviews: JSON.parse(String(r.adversarial_reviews_json || '[]')),
-        citationAudit: r.citation_audit_json
-          ? (JSON.parse(String(r.citation_audit_json)) as CitationAuditEntry[])
-          : undefined,
-        revisionRoundsCompleted: Number(r.revision_rounds_completed ?? 0),
-        durationMs:
-          r.duration_ms !== null && r.duration_ms !== undefined
-            ? Number(r.duration_ms)
-            : undefined,
-        routeTier: r.route_tier ? (String(r.route_tier) as RouteTier) : undefined,
-        routingLogId: r.routing_log_id ? String(r.routing_log_id) : undefined,
-        piiAudit: r.pii_audit_json ? JSON.parse(String(r.pii_audit_json)) : undefined,
-        createdAt: String(r.created_at),
-      });
-    }
-    stmt.free();
-    return messages;
-  }
-
-  getMessage(messageId: string): LegalMessage | null {
-    const stmt = this.db.prepare('SELECT * FROM messages WHERE id = ?');
-    stmt.bind([messageId]);
-    if (!stmt.step()) {
-      stmt.free();
-      return null;
-    }
-    const r = stmt.getAsObject() as Record<string, unknown>;
-    stmt.free();
+  private mapMessageRow(r: Record<string, unknown>): LegalMessage {
     const rawContent = String(r.content ?? '');
     const initialDraft = r.initial_draft_before_review
       ? String(r.initial_draft_before_review)
@@ -2148,8 +2129,72 @@ export class LegalDatabase {
       routeTier: r.route_tier ? (String(r.route_tier) as RouteTier) : undefined,
       routingLogId: r.routing_log_id ? String(r.routing_log_id) : undefined,
       piiAudit: r.pii_audit_json ? JSON.parse(String(r.pii_audit_json)) : undefined,
+      tokenUsage: r.token_usage_json
+        ? (JSON.parse(String(r.token_usage_json)) as TokenUsageMetrics)
+        : undefined,
+      taskIntent: r.task_intent ? (String(r.task_intent) as TaskIntentClass) : undefined,
+      responseStyle: r.response_style
+        ? (String(r.response_style) as ResponseStylePreset)
+        : undefined,
+      wasCancelled: Boolean(r.was_cancelled),
       createdAt: String(r.created_at),
     };
+  }
+
+  listMessages(matterId: string, issueId?: string | null): LegalMessage[] {
+    const stmt = issueId
+      ? this.db.prepare(
+          'SELECT * FROM messages WHERE matter_id = ? AND issue_id = ? ORDER BY created_at ASC'
+        )
+      : this.db.prepare(
+          'SELECT * FROM messages WHERE matter_id = ? ORDER BY created_at ASC'
+        );
+    stmt.bind(issueId ? [matterId, issueId] : [matterId]);
+    const messages: LegalMessage[] = [];
+    while (stmt.step()) {
+      messages.push(this.mapMessageRow(stmt.getAsObject() as Record<string, unknown>));
+    }
+    stmt.free();
+    return messages;
+  }
+
+  /**
+   * Returns messages strictly scoped to the active workstream:
+   * - When `issueId` is provided: only messages belonging to that Case Issue.
+   * - When `issueId` is null/undefined: only primary-matter messages (`issue_id IS NULL OR issue_id = ''`).
+   */
+  listWorkstreamMessages(matterId: string, issueId?: string | null): LegalMessage[] {
+    const stmt = issueId
+      ? this.db.prepare(
+          'SELECT * FROM messages WHERE matter_id = ? AND issue_id = ? ORDER BY created_at ASC'
+        )
+      : this.db.prepare(
+          "SELECT * FROM messages WHERE matter_id = ? AND (issue_id IS NULL OR issue_id = '') ORDER BY created_at ASC"
+        );
+    stmt.bind(issueId ? [matterId, issueId] : [matterId]);
+    const messages: LegalMessage[] = [];
+    while (stmt.step()) {
+      messages.push(this.mapMessageRow(stmt.getAsObject() as Record<string, unknown>));
+    }
+    stmt.free();
+    return messages;
+  }
+
+  getMessage(messageId: string): LegalMessage | null {
+    const stmt = this.db.prepare('SELECT * FROM messages WHERE id = ?');
+    stmt.bind([messageId]);
+    if (!stmt.step()) {
+      stmt.free();
+      return null;
+    }
+    const r = stmt.getAsObject() as Record<string, unknown>;
+    stmt.free();
+    return this.mapMessageRow(r);
+  }
+
+  deleteMessage(messageId: string, flush = true): void {
+    this.db.run('DELETE FROM messages WHERE id = ?', [messageId]);
+    if (flush) this.persist();
   }
 
   insertMessage(msg: LegalMessage, flush = true): LegalMessage {
@@ -2158,8 +2203,9 @@ export class LegalDatabase {
         id, matter_id, issue_id, role, content, category, is_edited, initial_draft_before_review,
         primary_provider, primary_model, review_mode_used,
         assembled_system_prompt_snapshot, tool_calls_json, adversarial_reviews_json, citation_audit_json,
-        revision_rounds_completed, duration_ms, route_tier, routing_log_id, pii_audit_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        revision_rounds_completed, duration_ms, route_tier, routing_log_id, pii_audit_json,
+        token_usage_json, task_intent, response_style, was_cancelled, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         msg.id,
         msg.matterId,
@@ -2181,6 +2227,10 @@ export class LegalDatabase {
         msg.routeTier ?? null,
         msg.routingLogId ?? null,
         msg.piiAudit ? JSON.stringify(msg.piiAudit) : null,
+        msg.tokenUsage ? JSON.stringify(msg.tokenUsage) : null,
+        msg.taskIntent ?? null,
+        msg.responseStyle ?? null,
+        msg.wasCancelled ? 1 : 0,
         msg.createdAt,
       ]
     );
@@ -2194,6 +2244,7 @@ export class LegalDatabase {
       adversarialReviews: AdversarialReviewRecord[];
       citationAudit?: CitationAuditEntry[];
       toolCalls?: ToolCallRecord[];
+      tokenUsage?: TokenUsageMetrics;
     },
     flush = true
   ): LegalMessage | null {
@@ -2206,17 +2257,20 @@ export class LegalDatabase {
         ? { citationAudit: updates.citationAudit }
         : {}),
       ...(updates.toolCalls !== undefined ? { toolCalls: updates.toolCalls } : {}),
+      ...(updates.tokenUsage !== undefined ? { tokenUsage: updates.tokenUsage } : {}),
     };
     this.db.run(
       `UPDATE messages
        SET adversarial_reviews_json = ?,
            citation_audit_json = ?,
-           tool_calls_json = ?
+           tool_calls_json = ?,
+           token_usage_json = ?
        WHERE id = ?`,
       [
         JSON.stringify(next.adversarialReviews ?? []),
         next.citationAudit ? JSON.stringify(next.citationAudit) : null,
         JSON.stringify(next.toolCalls ?? []),
+        next.tokenUsage ? JSON.stringify(next.tokenUsage) : null,
         messageId,
       ]
     );
@@ -3353,6 +3407,8 @@ export class LegalDatabase {
       debugModeEnabled: false,
       preDispatchReviewEnabled: false,
       corpusTokenBudget: DEFAULT_CORPUS_TOKEN_BUDGET,
+      monthlyBudgetUSD: null,
+      defaultResponseStyle: 'standard',
     };
     const rawStored = this.getKeyValue<
       Omit<PrivacyRoutingSettings, 'policyMode'> & {
@@ -3375,11 +3431,25 @@ export class LegalDatabase {
       ? migrateRetiredModelId(rawStored.economyModel) || rawStored.economyModel
       : rawStored.economyModel;
 
+    const normalizedBudget =
+      typeof rawStored.monthlyBudgetUSD === 'number' &&
+      Number.isFinite(rawStored.monthlyBudgetUSD) &&
+      rawStored.monthlyBudgetUSD >= 0
+        ? rawStored.monthlyBudgetUSD
+        : null;
+    const normalizedStyle: ResponseStylePreset =
+      rawStored.defaultResponseStyle === 'concise' ||
+      rawStored.defaultResponseStyle === 'comprehensive'
+        ? rawStored.defaultResponseStyle
+        : 'standard';
+
     const cleaned: PrivacyRoutingSettings = {
       policyMode: normalizedPolicyMode,
       debugModeEnabled: Boolean(rawStored.debugModeEnabled),
       preDispatchReviewEnabled: Boolean(rawStored.preDispatchReviewEnabled),
       corpusTokenBudget: clampCorpusTokenBudget(rawStored.corpusTokenBudget),
+      monthlyBudgetUSD: normalizedBudget,
+      defaultResponseStyle: normalizedStyle,
       ...(migratedProv ? { economyModelProvider: migratedProv } : {}),
       ...(migratedModel ? { economyModel: migratedModel } : {}),
     };
@@ -3405,6 +3475,20 @@ export class LegalDatabase {
         : updated.policyMode === 'smart_routing' || updated.policyMode === 'local_only_airgapped'
           ? 'smart_routing'
           : current.policyMode;
+    const nextBudget =
+      updated.monthlyBudgetUSD !== undefined
+        ? typeof updated.monthlyBudgetUSD === 'number' &&
+          Number.isFinite(updated.monthlyBudgetUSD) &&
+          updated.monthlyBudgetUSD >= 0
+          ? Number(updated.monthlyBudgetUSD.toFixed(2))
+          : null
+        : current.monthlyBudgetUSD ?? null;
+    const nextStyle: ResponseStylePreset =
+      updated.defaultResponseStyle === 'concise' ||
+      updated.defaultResponseStyle === 'standard' ||
+      updated.defaultResponseStyle === 'comprehensive'
+        ? updated.defaultResponseStyle
+        : current.defaultResponseStyle ?? 'standard';
     const merged: PrivacyRoutingSettings = {
       ...current,
       ...(updated.debugModeEnabled !== undefined
@@ -3416,6 +3500,8 @@ export class LegalDatabase {
       ...(updated.corpusTokenBudget !== undefined
         ? { corpusTokenBudget: clampCorpusTokenBudget(updated.corpusTokenBudget) }
         : {}),
+      monthlyBudgetUSD: nextBudget,
+      defaultResponseStyle: nextStyle,
       policyMode: incomingPolicy,
       ...(updated.economyModelProvider !== undefined
         ? {
@@ -3484,6 +3570,183 @@ export class LegalDatabase {
       this.db.run('DELETE FROM routing_debug_logs');
     }
     this.persist();
+  }
+
+  updateRoutingDebugLog(log: RoutingDecisionLog, flush = true): void {
+    this.insertRoutingDebugLog(log, flush);
+  }
+
+  // --- Turn Usage & Cumulative Monthly/Matter Spend Ledger ---
+  private mapTurnUsageRow(r: Record<string, unknown>): TurnUsageRecord {
+    let calls: UsageCallBreakdown[] | undefined;
+    if (r.calls_json) {
+      try {
+        calls = JSON.parse(String(r.calls_json)) as UsageCallBreakdown[];
+      } catch {
+        calls = undefined;
+      }
+    }
+    return {
+      id: String(r.id),
+      matterId: String(r.matter_id),
+      issueId: r.issue_id ? String(r.issue_id) : undefined,
+      messageId: r.message_id ? String(r.message_id) : undefined,
+      provider: String(r.provider) as LLMProviderId,
+      model: String(r.model),
+      taskIntent: String(r.task_intent || 'formal_draft') as TaskIntentClass,
+      responseStyle: String(r.response_style || 'standard') as ResponseStylePreset,
+      inputTokens: Number(r.input_tokens || 0),
+      outputTokens: Number(r.output_tokens || 0),
+      cachedTokens: Number(r.cached_tokens || 0),
+      totalTokens: Number(r.total_tokens || 0),
+      costUSD: Number(r.cost_usd || 0),
+      isEstimated: Boolean(r.is_estimated),
+      callCount: Number(r.call_count || 1),
+      calls,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  insertTurnUsage(record: TurnUsageRecord, flush = true): TurnUsageRecord {
+    this.db.run(
+      `INSERT OR REPLACE INTO turn_usage_ledger (
+        id, matter_id, issue_id, message_id, provider, model, task_intent, response_style,
+        input_tokens, output_tokens, cached_tokens, total_tokens, cost_usd, is_estimated,
+        call_count, calls_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        record.id,
+        record.matterId,
+        record.issueId ?? null,
+        record.messageId ?? null,
+        record.provider,
+        record.model,
+        record.taskIntent,
+        record.responseStyle,
+        Math.max(0, Math.round(record.inputTokens || 0)),
+        Math.max(0, Math.round(record.outputTokens || 0)),
+        Math.max(0, Math.round(record.cachedTokens || 0)),
+        Math.max(0, Math.round(record.totalTokens || 0)),
+        Number((record.costUSD || 0).toFixed(6)),
+        record.isEstimated ? 1 : 0,
+        Math.max(1, Math.round(record.callCount || 1)),
+        record.calls ? JSON.stringify(record.calls) : null,
+        record.createdAt,
+      ]
+    );
+    if (flush) this.persist();
+    return record;
+  }
+
+  listTurnUsage(options?: { matterId?: string; limit?: number }): TurnUsageRecord[] {
+    let query = 'SELECT * FROM turn_usage_ledger';
+    const params: (string | number)[] = [];
+    if (options?.matterId) {
+      query += ' WHERE matter_id = ?';
+      params.push(options.matterId);
+    }
+    query += ' ORDER BY created_at DESC LIMIT ?';
+    params.push(options?.limit ?? 100);
+    const stmt = this.db.prepare(query);
+    stmt.bind(params);
+    const rows: TurnUsageRecord[] = [];
+    while (stmt.step()) {
+      rows.push(this.mapTurnUsageRow(stmt.getAsObject() as Record<string, unknown>));
+    }
+    stmt.free();
+    return rows;
+  }
+
+  getUsageSpendSummary(matterId: string, now: Date = new Date()): UsageSpendSummary {
+    const year = now.getFullYear();
+    const monthIdx = now.getMonth();
+    const currentMonthKey = `${year}-${String(monthIdx + 1).padStart(2, '0')}`;
+    const startOfMonthMs = new Date(year, monthIdx, 1, 0, 0, 0, 0).getTime();
+    const startOfNextMonthMs = new Date(year, monthIdx + 1, 1, 0, 0, 0, 0).getTime();
+
+    const stmt = this.db.prepare(
+      'SELECT * FROM turn_usage_ledger ORDER BY created_at DESC'
+    );
+    let monthCostUSD = 0;
+    let monthInputTokens = 0;
+    let monthOutputTokens = 0;
+    let monthCachedTokens = 0;
+    let monthTurnCount = 0;
+    let monthHasEstimated = false;
+
+    let matterCostUSD = 0;
+    let matterInputTokens = 0;
+    let matterOutputTokens = 0;
+    let matterCachedTokens = 0;
+    let matterTurnCount = 0;
+    let matterHasEstimated = false;
+    let latestTurn: TurnUsageRecord | null = null;
+
+    while (stmt.step()) {
+      const rec = this.mapTurnUsageRow(stmt.getAsObject() as Record<string, unknown>);
+      const createdMs = Date.parse(rec.createdAt);
+      if (
+        Number.isFinite(createdMs) &&
+        createdMs >= startOfMonthMs &&
+        createdMs < startOfNextMonthMs
+      ) {
+        monthCostUSD += rec.costUSD;
+        monthInputTokens += rec.inputTokens;
+        monthOutputTokens += rec.outputTokens;
+        monthCachedTokens += rec.cachedTokens;
+        monthTurnCount += 1;
+        if (rec.isEstimated) monthHasEstimated = true;
+      }
+
+      if (matterId && rec.matterId === matterId) {
+        if (!latestTurn) latestTurn = rec;
+        matterCostUSD += rec.costUSD;
+        matterInputTokens += rec.inputTokens;
+        matterOutputTokens += rec.outputTokens;
+        matterCachedTokens += rec.cachedTokens;
+        matterTurnCount += 1;
+        if (rec.isEstimated) matterHasEstimated = true;
+      }
+    }
+    stmt.free();
+
+    monthCostUSD = Number(monthCostUSD.toFixed(6));
+    matterCostUSD = Number(matterCostUSD.toFixed(6));
+
+    const settings = this.getPrivacyRoutingSettings();
+    const monthlyBudgetUSD =
+      typeof settings.monthlyBudgetUSD === 'number' &&
+      Number.isFinite(settings.monthlyBudgetUSD) &&
+      settings.monthlyBudgetUSD > 0
+        ? settings.monthlyBudgetUSD
+        : null;
+    const budgetPercentUsed =
+      monthlyBudgetUSD !== null
+        ? Number(((monthCostUSD / monthlyBudgetUSD) * 100).toFixed(1))
+        : null;
+    const budgetAlertTriggered =
+      monthlyBudgetUSD !== null && monthCostUSD >= monthlyBudgetUSD;
+
+    return {
+      currentMonthKey,
+      monthCostUSD,
+      monthInputTokens,
+      monthOutputTokens,
+      monthCachedTokens,
+      monthTurnCount,
+      monthHasEstimated,
+      matterId,
+      matterCostUSD,
+      matterInputTokens,
+      matterOutputTokens,
+      matterCachedTokens,
+      matterTurnCount,
+      matterHasEstimated,
+      latestTurn,
+      monthlyBudgetUSD,
+      budgetAlertTriggered,
+      budgetPercentUsed,
+    };
   }
 }
 

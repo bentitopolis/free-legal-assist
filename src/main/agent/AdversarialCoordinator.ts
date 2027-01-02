@@ -9,8 +9,14 @@ import {
   Matter,
   OpinionSegmentRole,
   ToolCallRecord,
+  UsageCallBreakdown,
 } from '../../shared/types';
-import { MultiLLMClient } from './providers/MultiLLMClient';
+import {
+  isTurnCancelledError,
+  MultiLLMClient,
+  TurnCancelledError,
+} from './providers/MultiLLMClient';
+import { buildEstimatedUsage } from './providers/ModelPricing';
 
 export interface CriticCitationAssessment {
   citationId: string;
@@ -99,12 +105,14 @@ export class AdversarialCoordinator {
     citationDossier?: string;
     citationAudit?: CitationAuditEntry[];
     enforceCredentialSkip?: boolean;
+    signal?: AbortSignal;
   }): Promise<{
     reviews: AdversarialReviewRecord[];
     requiresRevision: boolean;
     combinedObjections: AdversarialObjection[];
     updatedCitationAudit: CitationAuditEntry[];
     hasReviewerError: boolean;
+    usageCalls: UsageCallBreakdown[];
   }> {
     const {
       messageId,
@@ -118,7 +126,12 @@ export class AdversarialCoordinator {
       citationDossier,
       citationAudit = [],
       enforceCredentialSkip = false,
+      signal,
     } = params;
+
+    if (signal?.aborted) {
+      throw new TurnCancelledError();
+    }
 
     if (config.mode === 'direct_bypass') {
       return {
@@ -127,6 +140,7 @@ export class AdversarialCoordinator {
         combinedObjections: [],
         updatedCitationAudit: citationAudit,
         hasReviewerError: false,
+        usageCalls: [],
       };
     }
 
@@ -145,6 +159,7 @@ export class AdversarialCoordinator {
     const criticTasks: Promise<{
       review: AdversarialReviewRecord;
       assessments: CriticCitationAssessment[];
+      usageCall?: UsageCallBreakdown;
     }>[] = [
       this.runCritic({
         messageId,
@@ -164,6 +179,7 @@ export class AdversarialCoordinator {
         citationDossier,
         citationAudit,
         enforceCredentialSkip,
+        signal,
       }),
     ];
 
@@ -185,12 +201,16 @@ export class AdversarialCoordinator {
           matter,
           isVermontCriminal,
           enforceCredentialSkip,
+          signal,
         })
       );
     }
 
     const results = await Promise.all(criticTasks);
     const reviews = results.map((r) => r.review);
+    const usageCalls: UsageCallBreakdown[] = results
+      .map((r) => r.usageCall)
+      .filter((u): u is UsageCallBreakdown => Boolean(u));
     const auditorResult = results.find((r) => r.review.criticRole === 'CITATION_AUDITOR');
     const auditorFailed =
       !auditorResult ||
@@ -243,6 +263,7 @@ export class AdversarialCoordinator {
       combinedObjections,
       updatedCitationAudit: updatedAudit,
       hasReviewerError,
+      usageCalls,
     };
   }
 
@@ -425,9 +446,11 @@ export class AdversarialCoordinator {
     citationDossier?: string;
     citationAudit?: CitationAuditEntry[];
     enforceCredentialSkip?: boolean;
+    signal?: AbortSignal;
   }): Promise<{
     review: AdversarialReviewRecord;
     assessments: CriticCitationAssessment[];
+    usageCall?: UsageCallBreakdown;
   }> {
     const {
       messageId,
@@ -445,7 +468,12 @@ export class AdversarialCoordinator {
       citationDossier,
       citationAudit = [],
       enforceCredentialSkip = false,
+      signal,
     } = params;
+
+    if (signal?.aborted) {
+      throw new TurnCancelledError();
+    }
 
     const includeDossier =
       criticRole === 'CITATION_AUDITOR' && Boolean(citationDossier && citationDossier.trim());
@@ -480,13 +508,38 @@ export class AdversarialCoordinator {
     ].join('\n');
 
     if (this.llmClient.hasLiveCredentials(provider)) {
+      const usageRole: UsageCallBreakdown['role'] =
+        round > 1
+          ? 'post_revision_audit'
+          : criticRole === 'CITATION_AUDITOR'
+            ? 'citation_auditor'
+            : 'opposing_counsel';
       try {
         const res = await this.llmClient.generateText({
           provider,
           model,
           systemPrompt,
           userPrompt: criticInput,
+          signal,
         });
+        const callMetrics =
+          res.usage ||
+          buildEstimatedUsage({
+            provider,
+            model,
+            inputText: `${systemPrompt}\n${criticInput}`,
+            outputText: res.text || '',
+          });
+        const usageCall: UsageCallBreakdown = {
+          role: usageRole,
+          provider: res.providerUsed || provider,
+          model: res.modelUsed || model,
+          inputTokens: callMetrics.inputTokens,
+          outputTokens: callMetrics.outputTokens,
+          cachedTokens: callMetrics.cachedTokens,
+          costUSD: callMetrics.estimatedCostUSD,
+          isEstimated: callMetrics.isEstimated,
+        };
 
         if (!res.text || !res.text.trim()) {
           const emptyErr = 'Reviewer returned an empty response.';
@@ -508,6 +561,7 @@ export class AdversarialCoordinator {
               createdAt: new Date().toISOString(),
             },
             assessments: [],
+            usageCall,
           };
         }
 
@@ -530,6 +584,7 @@ export class AdversarialCoordinator {
               createdAt: new Date().toISOString(),
             },
             assessments: parsed.citationAssessments,
+            usageCall,
           };
         }
 
@@ -554,8 +609,12 @@ export class AdversarialCoordinator {
             createdAt: new Date().toISOString(),
           },
           assessments: [],
+          usageCall,
         };
       } catch (err) {
+        if (isTurnCancelledError(err) || signal?.aborted) {
+          throw new TurnCancelledError();
+        }
         const errMsg = (err as Error).message.replace(/[\r\n]+/g, ' ').trim();
         return {
           review: {

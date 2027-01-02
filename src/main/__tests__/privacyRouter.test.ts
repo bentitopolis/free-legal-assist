@@ -1174,5 +1174,42 @@ describe('Phase 2 Item 7: LocalPrivacyModelRouter, PiiScrubberVault & RoutingDeb
         globalThis.fetch = origFetch;
       }
     }, 30000);
+
+    it('scrubs PII across multi-turn conversation history, rehydrates split streaming tokens without flicker, and keeps short draft revisions on FRONTIER_REASONING (Issue #22)', async () => {
+      const router = new LocalPrivacyModelRouter(db);
+      const res = await router.evaluateAndScrub({
+        matter: sampleMatter,
+        userPrompt: 'Tighten section II',
+        corpusExcerpts: 'BWC transcript mentions Marcus Thorne.',
+        conversationHistory: [
+          { role: 'user', content: 'Draft motion for Marcus Thorne (SSN 008-55-4829).' },
+          { role: 'assistant', content: 'Section II addresses Marcus Thorne and Trooper Garrett Cole.' },
+        ],
+        hasPriorWorkProduct: true,
+        persistLog: false,
+      });
+
+      // Short follow-up refinement must NOT downgrade to FAST_ECONOMY
+      expect(res.selectedTier).toBe('FRONTIER_REASONING');
+      expect(res.decisionLog.classification.inferredIntent).toBe('draft_revision');
+
+      // Scrubbed conversation history must contain zero raw PII
+      const joinedHistory = res.scrubbedHistory.map((m) => m.content).join('\n');
+      expect(joinedHistory).not.toContain('Marcus Thorne');
+      expect(joinedHistory).not.toContain('008-55-4829');
+      expect(joinedHistory).not.toContain('Trooper Garrett Cole');
+      expect(() => res.vault.assertNoLeaks(res.scrubbedHistory.map((m) => m.content))).not.toThrow();
+
+      // StreamingPiiRehydrator rehydrates split placeholders across chunk boundaries cleanly
+      const rehydrator = res.vault.createStreamingRehydrator();
+      const clientToken = res.vault.getPseudonym('Marcus Thorne') || '[CLIENT_DEFENDANT_1]';
+      const splitAt = Math.floor(clientToken.length / 2);
+      const out1 = rehydrator.push(`Defendant ${clientToken.slice(0, splitAt)}`);
+      expect(out1).toBe('Defendant ');
+      expect(out1).not.toContain('[');
+      const out2 = rehydrator.push(`${clientToken.slice(splitAt)} exited.`);
+      const out3 = rehydrator.flush();
+      expect(`${out1}${out2}${out3}`).toBe('Defendant Marcus Thorne exited.');
+    });
   });
 });

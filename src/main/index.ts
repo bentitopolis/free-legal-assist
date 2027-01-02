@@ -39,6 +39,7 @@ import {
   PracticeAreaId,
   PractitionerProfileId,
   PrivacyRoutingSettings,
+  ResponseStylePreset,
   ScannedPdfExtractionResult,
   SystemPromptSettings,
   UpdateMatterPayload,
@@ -51,6 +52,10 @@ let folderWatcher: MatterFolderWatcher;
 const scannedPdfExtractor = new ScannedPdfExtractor();
 let updaterService: DesktopUpdaterService;
 let activeMatterId = '';
+const activeTurnControllers = new Map<
+  string,
+  { controller: AbortController; matterId: string }
+>();
 
 function createSafeStorageEncryptor(): SecretEncryptor {
   return {
@@ -192,6 +197,7 @@ function buildBootstrapState(): AppBootstrapState {
     privacyRoutingSettings,
     recentRoutingLogs: db.listRoutingDebugLogs(activeMatterId || undefined, 20),
     ancillaryModelRegistry,
+    usageSummary: db.getUsageSpendSummary(activeMatterId),
   };
 }
 
@@ -577,6 +583,7 @@ function registerIpcHandlers(): void {
         issueId?: string;
         userPrompt: string;
         searchMatterRecord?: boolean;
+        responseStyle?: ResponseStylePreset;
         overrideReviewMode?: AdversarialReviewMode;
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
@@ -600,10 +607,12 @@ function registerIpcHandlers(): void {
     async (
       _event,
       payload: {
+        turnId?: string;
         matterId: string;
         issueId?: string;
         userPrompt: string;
         searchMatterRecord?: boolean;
+        responseStyle?: ResponseStylePreset;
         overrideReviewMode?: AdversarialReviewMode;
         overridePracticeAreaId?: PracticeAreaId;
         overridePrimaryProvider?: LLMProviderId;
@@ -615,14 +624,61 @@ function registerIpcHandlers(): void {
         payload.issueId !== undefined
           ? payload.issueId
           : db.getActiveIssueId(payload.matterId) || undefined;
-      await agentLoop.runTurn({
-        ...payload,
-        issueId: effectiveIssueId,
-        onProgress: (progressEvent) => {
-          mainWindow?.webContents.send('legal:agent-progress', progressEvent);
-        },
+      const turnId =
+        payload.turnId ||
+        `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const controller = new AbortController();
+      activeTurnControllers.set(turnId, {
+        controller,
+        matterId: payload.matterId,
       });
+      try {
+        await agentLoop.runTurn({
+          ...payload,
+          turnId,
+          issueId: effectiveIssueId,
+          signal: controller.signal,
+          onProgress: (progressEvent) => {
+            mainWindow?.webContents.send('legal:agent-progress', progressEvent);
+          },
+          onStreamChunk: (streamEvent) => {
+            mainWindow?.webContents.send('legal:agent-stream-chunk', streamEvent);
+          },
+        });
+      } finally {
+        activeTurnControllers.delete(turnId);
+      }
       return buildBootstrapState();
+    }
+  );
+
+  ipcMain.handle(
+    'legal:cancel-turn',
+    async (
+      _event,
+      payload?: { turnId?: string; matterId?: string }
+    ): Promise<{ cancelled: boolean }> => {
+      let cancelled = false;
+      if (payload?.turnId) {
+        const entry = activeTurnControllers.get(payload.turnId);
+        if (entry) {
+          entry.controller.abort();
+          cancelled = true;
+        }
+      } else if (payload?.matterId) {
+        for (const entry of activeTurnControllers.values()) {
+          if (entry.matterId === payload.matterId) {
+            entry.controller.abort();
+            cancelled = true;
+          }
+        }
+      } else {
+        for (const entry of activeTurnControllers.values()) {
+          entry.controller.abort();
+          cancelled = true;
+        }
+      }
+      return { cancelled };
     }
   );
 
@@ -1467,6 +1523,10 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  for (const entry of activeTurnControllers.values()) {
+    entry.controller.abort();
+  }
+  activeTurnControllers.clear();
   CliAgentDriverManager.stopAllSetupTerminalSessions();
 });
 

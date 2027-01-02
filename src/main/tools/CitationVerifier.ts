@@ -4,6 +4,10 @@ import {
   MatterDocument,
   OpinionSegmentRole,
 } from '../../shared/types';
+import {
+  isTurnCancelledError,
+  TurnCancelledError,
+} from '../agent/providers/CliAgentDriverManager';
 import { LegalDatabase } from '../db/database';
 
 export interface ExtractedCitation {
@@ -95,11 +99,28 @@ const MAX_LOOKUP_BATCH = 250;
 const DEFAULT_MAX_OPINION_FETCHES = 12;
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
-function createFetchSignal(timeoutMs: number): AbortSignal | undefined {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return AbortSignal.timeout(timeoutMs);
+function createFetchSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): AbortSignal | undefined {
+  const timeoutSig =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  if (!externalSignal) return timeoutSig;
+  if (!timeoutSig) return externalSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([timeoutSig, externalSignal]);
   }
-  return undefined;
+  const combined = new AbortController();
+  const abort = () => combined.abort();
+  if (externalSignal.aborted || timeoutSig.aborted) {
+    combined.abort();
+  } else {
+    externalSignal.addEventListener('abort', abort, { once: true });
+    timeoutSig.addEventListener('abort', abort, { once: true });
+  }
+  return combined.signal;
 }
 
 function buildLookupKeys(citation: string): string[] {
@@ -1220,8 +1241,10 @@ export class CitationVerifier {
     cluster: CourtListenerClusterSummary,
     fetchFn: typeof fetch,
     token: string,
-    liveFetchCounter: { count: number; rateLimited: boolean }
+    liveFetchCounter: { count: number; rateLimited: boolean },
+    signal?: AbortSignal
   ): Promise<CachedClusterOpinions | null> {
+    if (signal?.aborted) throw new TurnCancelledError();
     const cacheKey = `cluster:${cluster.id}`;
     const cached = this.db.getCitationCache<CachedClusterOpinions>(cacheKey);
     if (cached) return cached;
@@ -1261,7 +1284,7 @@ export class CitationVerifier {
       const opRes = await fetchFn(opUrl, {
         method: 'GET',
         headers,
-        signal: createFetchSignal(this.fetchTimeoutMs),
+        signal: createFetchSignal(this.fetchTimeoutMs, signal),
       });
       if (opRes.status === 429) {
         liveFetchCounter.rateLimited = true;
@@ -1287,7 +1310,7 @@ export class CitationVerifier {
           const clRes = await fetchFn(clUrl, {
             method: 'GET',
             headers,
-            signal: createFetchSignal(this.fetchTimeoutMs),
+            signal: createFetchSignal(this.fetchTimeoutMs, signal),
           });
           if (clRes.status === 429) {
             liveFetchCounter.rateLimited = true;
@@ -1295,7 +1318,10 @@ export class CitationVerifier {
             const clJson = (await clRes.json()) as Partial<CourtListenerClusterSummary>;
             enrichedCluster = { ...cluster, ...clJson };
           }
-        } catch {
+        } catch (clErr) {
+          if (isTurnCancelledError(clErr) || signal?.aborted) {
+            throw new TurnCancelledError();
+          }
           // Best-effort cluster metadata enrichment
         }
       }
@@ -1305,7 +1331,10 @@ export class CitationVerifier {
         this.db.setCitationCache(cacheKey, parsed);
       }
       return parsed;
-    } catch {
+    } catch (err) {
+      if (isTurnCancelledError(err) || signal?.aborted) {
+        throw new TurnCancelledError();
+      }
       return null;
     }
   }
@@ -1367,6 +1396,7 @@ export class CitationVerifier {
     fetchFn: typeof fetch | null;
     liveFetchCounter: { count: number; rateLimited: boolean };
     nowIso: string;
+    signal?: AbortSignal;
   }): Promise<{
     entry: CitationAuditEntry;
     context: CitationVerificationContext;
@@ -1380,6 +1410,7 @@ export class CitationVerifier {
       fetchFn,
       liveFetchCounter,
       nowIso,
+      signal,
     } = params;
 
     const canonicalName = bestCluster.case_name || bestCluster.case_name_full;
@@ -1397,7 +1428,8 @@ export class CitationVerifier {
         bestCluster,
         fetchFn,
         token,
-        liveFetchCounter
+        liveFetchCounter,
+        signal
       );
     }
 
@@ -1505,8 +1537,11 @@ export class CitationVerifier {
   async verifyDraftCitations(
     matterId: string,
     draftText: string,
-    docsOverride?: MatterDocument[]
+    docsOverride?: MatterDocument[],
+    options?: { signal?: AbortSignal }
   ): Promise<CitationVerificationResult> {
+    const signal = options?.signal;
+    if (signal?.aborted) throw new TurnCancelledError();
     const extracted = extractCitationsFromDraft(draftText);
     const docs = docsOverride ?? this.db.listDocuments(matterId);
     const authorityDocs = docs.filter((d) => d.category === 'STATUTE_AUTHORITY');
@@ -1560,6 +1595,7 @@ export class CitationVerifier {
 
       // PII-safe batch lookup: send ONLY extracted normalized citation strings (never draft prose)
       for (let i = 0; i < uncached.length; i += MAX_LOOKUP_BATCH) {
+        if (signal?.aborted) throw new TurnCancelledError();
         const batch = uncached.slice(i, i + MAX_LOOKUP_BATCH);
         try {
           usedLiveCourtListener = true;
@@ -1573,7 +1609,7 @@ export class CitationVerifier {
                 Accept: 'application/json',
               },
               body: new URLSearchParams({ text: batch.join('\n') }).toString(),
-              signal: createFetchSignal(this.fetchTimeoutMs),
+              signal: createFetchSignal(this.fetchTimeoutMs, signal),
             }
           );
 
@@ -1620,6 +1656,9 @@ export class CitationVerifier {
             }
           }
         } catch (err) {
+          if (isTurnCancelledError(err) || signal?.aborted) {
+            throw new TurnCancelledError();
+          }
           lookupErrorReason = `CourtListener unreachable: ${(err as Error).message}`;
           break;
         }
@@ -1631,6 +1670,7 @@ export class CitationVerifier {
     const liveFetchCounter = { count: 0, rateLimited };
 
     for (const ext of extracted) {
+      if (signal?.aborted) throw new TurnCancelledError();
       const localMatch = this.findInLocalAuthorityCorpus(ext, authorityDocs);
 
       if (ext.citationKind !== 'CASE') {
@@ -1698,6 +1738,7 @@ export class CitationVerifier {
           fetchFn,
           liveFetchCounter,
           nowIso,
+          signal,
         });
         if (liveFetchCounter.rateLimited) rateLimited = true;
         entries.push(built.entry);
@@ -1726,6 +1767,7 @@ export class CitationVerifier {
             fetchFn,
             liveFetchCounter,
             nowIso,
+            signal,
           });
           if (liveFetchCounter.rateLimited) rateLimited = true;
           entries.push(built.entry);
