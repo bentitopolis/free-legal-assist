@@ -637,21 +637,26 @@ export class OnnxPiiClassifier {
       const mapped = this.mapOnnxLabelToEntity(span.label, span.text);
       if (!mapped || span.score < mapped.minScore) continue;
 
+      const entityName =
+        span.label === 'US_SSN' || span.label === 'US_ITIN'
+          ? span.text.replace(/^(?:SSN|SS#?|ITIN|Tax\s+ID)[:#\s]+/i, '').trim() || span.text
+          : span.text;
+
       // Skip bare surname/fragment already covered by a titled officer or judge entry
       const coveredByTitled = entities.some(
         (e) =>
           (e.category === 'OFFICER_NAME' || e.category === 'JUDGE_NAME') &&
-          e.name.toLowerCase().includes(span.text.toLowerCase())
+          e.name.toLowerCase().includes(entityName.toLowerCase())
       );
       if (coveredByTitled) continue;
 
       if (
         !entities.some(
-          (e) => e.name.toLowerCase() === span.text.toLowerCase()
+          (e) => e.name.toLowerCase() === entityName.toLowerCase()
         )
       ) {
         entities.push({
-          name: span.text,
+          name: entityName,
           category: mapped.category,
           tokenPrefix: mapped.tokenPrefix,
         });

@@ -457,6 +457,92 @@ export interface AdversarialReviewRecord {
   createdAt: string;
 }
 
+export type TaskIntentClass =
+  | 'lookup_extract'
+  | 'summarize_advisory'
+  | 'formal_draft';
+
+export type ResponseStylePreset = 'concise' | 'standard' | 'comprehensive';
+
+export interface LLMConversationMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface TokenUsageMetrics {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUSD: number;
+  isEstimated: boolean;
+  provider?: LLMProviderId;
+  model?: string;
+  callCount?: number;
+}
+
+export type UsageCallRole =
+  | 'primary'
+  | 'continuation'
+  | 'map_batch'
+  | 'reduce'
+  | 'citation_auditor'
+  | 'opposing_counsel'
+  | 'revision'
+  | 'post_revision_audit';
+
+export interface UsageCallBreakdown {
+  role: UsageCallRole;
+  provider: LLMProviderId;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  costUSD: number;
+  isEstimated: boolean;
+}
+
+export interface TurnUsageRecord {
+  id: string;
+  matterId: string;
+  issueId?: string;
+  messageId?: string;
+  provider: LLMProviderId;
+  model: string;
+  taskIntent: TaskIntentClass;
+  responseStyle: ResponseStylePreset;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  costUSD: number;
+  isEstimated: boolean;
+  callCount: number;
+  calls?: UsageCallBreakdown[];
+  createdAt: string;
+}
+
+export interface UsageSpendSummary {
+  currentMonthKey: string;
+  monthCostUSD: number;
+  monthInputTokens: number;
+  monthOutputTokens: number;
+  monthCachedTokens: number;
+  monthTurnCount: number;
+  monthHasEstimated: boolean;
+  matterId: string;
+  matterCostUSD: number;
+  matterInputTokens: number;
+  matterOutputTokens: number;
+  matterCachedTokens: number;
+  matterTurnCount: number;
+  matterHasEstimated: boolean;
+  latestTurn?: TurnUsageRecord | null;
+  monthlyBudgetUSD: number | null;
+  budgetAlertTriggered: boolean;
+  budgetPercentUsed: number | null;
+}
+
 export interface LegalMessage {
   id: string;
   matterId: string;
@@ -478,6 +564,10 @@ export interface LegalMessage {
   routeTier?: RouteTier;
   routingLogId?: string;
   piiAudit?: PiiMaskingAudit;
+  tokenUsage?: TokenUsageMetrics;
+  taskIntent?: TaskIntentClass;
+  responseStyle?: ResponseStylePreset;
+  wasCancelled?: boolean;
   createdAt: string;
 }
 
@@ -492,6 +582,7 @@ export type AgentLoopPhase =
   | 'adversarial_review'
   | 'revising_after_critique'
   | 'completed'
+  | 'cancelled'
   | 'error';
 
 export interface AgentProgressEvent {
@@ -501,6 +592,16 @@ export interface AgentProgressEvent {
   detailText?: string;
   toolCall?: ToolCallRecord;
   criticUpdate?: AdversarialReviewRecord;
+}
+
+export interface AgentStreamChunkEvent {
+  turnId: string;
+  matterId: string;
+  issueId?: string;
+  phase: AgentLoopPhase;
+  delta: string;
+  fullText: string;
+  reset?: boolean;
 }
 
 export interface AssembledPromptPreview {
@@ -643,6 +744,10 @@ export interface RoutingDecisionLog {
     frontierBaselineCostUSD: number;
     estimatedSavingsUSD: number;
   };
+  actualUsage?: TokenUsageMetrics;
+  usageCalls?: UsageCallBreakdown[];
+  taskIntent?: TaskIntentClass;
+  responseStyle?: ResponseStylePreset;
   piiAudit: PiiMaskingAudit;
 }
 
@@ -709,6 +814,8 @@ export interface PrivacyRoutingSettings {
   economyModelProvider?: LLMProviderId;
   economyModel?: string;
   corpusTokenBudget?: number;
+  monthlyBudgetUSD?: number | null;
+  defaultResponseStyle?: ResponseStylePreset;
 }
 
 export interface PreDispatchReviewPayload {
@@ -721,6 +828,10 @@ export interface PreDispatchReviewPayload {
   scrubbedOpposingCounselSystemPrompt?: string;
   scrubbedCorpusPreview: string;
   scrubbedCorpusTotalChars?: number;
+  scrubbedHistoryCount?: number;
+  scrubbedHistoryPreview?: string;
+  taskIntent?: TaskIntentClass;
+  responseStyle?: ResponseStylePreset;
   selectedTier: RouteTier;
   selectedProvider: LLMProviderId;
   selectedModel: string;
@@ -748,6 +859,7 @@ export interface AppBootstrapState {
   privacyRoutingSettings: PrivacyRoutingSettings;
   recentRoutingLogs: RoutingDecisionLog[];
   ancillaryModelRegistry: AncillaryModelRegistryState;
+  usageSummary?: UsageSpendSummary;
 }
 
 export interface DocxTrackedChange {

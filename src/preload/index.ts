@@ -4,6 +4,7 @@ import {
   AdversarialReviewMode,
   AgentProgressEvent,
   AgentSetupTerminalEvent,
+  AgentStreamChunkEvent,
   AncillaryCheckerRole,
   AncillaryModelRegistryState,
   AppBootstrapState,
@@ -24,6 +25,7 @@ import {
   PractitionerProfileId,
   PreDispatchReviewPayload,
   PrivacyRoutingSettings,
+  ResponseStylePreset,
   RoutingDecisionLog,
   ScannedPdfExtractionResult,
   SystemPromptSettings,
@@ -62,6 +64,7 @@ export interface LexHarnessBridge {
     issueId?: string;
     userPrompt: string;
     searchMatterRecord?: boolean;
+    responseStyle?: ResponseStylePreset;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
@@ -69,16 +72,22 @@ export interface LexHarnessBridge {
     extraConfidentialEntities?: MatterConfidentialEntity[];
   }): Promise<PreDispatchReviewPayload>;
   runTurn(payload: {
+    turnId?: string;
     matterId: string;
     issueId?: string;
     userPrompt: string;
     searchMatterRecord?: boolean;
+    responseStyle?: ResponseStylePreset;
     overrideReviewMode?: AdversarialReviewMode;
     overridePracticeAreaId?: PracticeAreaId;
     overridePrimaryProvider?: LLMProviderId;
     overridePrimaryModel?: string;
     extraConfidentialEntities?: MatterConfidentialEntity[];
   }): Promise<AppBootstrapState>;
+  cancelTurn(payload?: {
+    turnId?: string;
+    matterId?: string;
+  }): Promise<{ cancelled: boolean }>;
   scanMatterRoster(payload: { matterId: string }): Promise<AppBootstrapState>;
   retryMessageReview(payload: {
     matterId: string;
@@ -277,6 +286,7 @@ export interface LexHarnessBridge {
   openReleaseNotesUrl(payload: { url: string }): Promise<boolean>;
   onUpdateState(callback: (state: DesktopUpdateState) => void): () => void;
   onAgentProgress(callback: (event: AgentProgressEvent) => void): () => void;
+  onAgentStreamChunk(callback: (event: AgentStreamChunkEvent) => void): () => void;
   onAgentSetupTerminal(callback: (event: AgentSetupTerminalEvent) => void): () => void;
   onMatterFolderSynced(
     callback: (event: { result: FolderSyncResult; state: AppBootstrapState }) => void
@@ -298,6 +308,7 @@ const bridge: LexHarnessBridge = {
     ipcRenderer.invoke('legal:select-practitioner-profile', profileId),
   prepareTurn: (payload) => ipcRenderer.invoke('legal:prepare-turn', payload),
   runTurn: (payload) => ipcRenderer.invoke('legal:run-turn', payload),
+  cancelTurn: (payload) => ipcRenderer.invoke('legal:cancel-turn', payload),
   scanMatterRoster: (payload) => ipcRenderer.invoke('legal:scan-matter-roster', payload),
   retryMessageReview: (payload) =>
     ipcRenderer.invoke('legal:retry-message-review', payload),
@@ -395,6 +406,13 @@ const bridge: LexHarnessBridge = {
     ipcRenderer.on('legal:agent-progress', listener);
     return () => {
       ipcRenderer.removeListener('legal:agent-progress', listener);
+    };
+  },
+  onAgentStreamChunk: (callback) => {
+    const listener = (_event: unknown, data: AgentStreamChunkEvent) => callback(data);
+    ipcRenderer.on('legal:agent-stream-chunk', listener);
+    return () => {
+      ipcRenderer.removeListener('legal:agent-stream-chunk', listener);
     };
   },
   onAgentSetupTerminal: (callback) => {

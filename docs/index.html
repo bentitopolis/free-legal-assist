@@ -713,6 +713,12 @@
                         Suppression &amp; Art. 11 ▾
                       </span>
                       <span
+                        id="tour-response-style-selector"
+                        class="px-2 py-1 rounded-lg bg-white/[0.04] text-[11px] text-zinc-300"
+                      >
+                        Standard ▾
+                      </span>
+                      <span
                         id="tour-search-record-btn"
                         class="px-2 py-1 rounded-lg bg-white/[0.04] text-[11px] text-zinc-300"
                       >
@@ -963,6 +969,26 @@
                       <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
                         <div class="font-semibold text-indigo-300">Force Frontier Reasoning</div>
                         <p class="text-[10.5px] text-slate-400">Routes every turn to top frontier models while masking client identities and case fingerprints locally.</p>
+                      </div>
+                      <div class="sm:col-span-2 p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
+                        <div class="flex flex-wrap items-center justify-between gap-1.5">
+                          <span class="font-semibold text-slate-200">Usage, Spend &amp; Monthly Budget</span>
+                          <span class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px]">Actual &amp; Estimated Tracking</span>
+                        </div>
+                        <div class="grid grid-cols-3 gap-2 text-[10.5px]">
+                          <div class="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                            <div class="text-slate-500 uppercase text-[9px]">Current Month</div>
+                            <div class="font-semibold text-emerald-300">$14.82</div>
+                          </div>
+                          <div class="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                            <div class="text-slate-500 uppercase text-[9px]">Active Matter</div>
+                            <div class="font-semibold text-slate-200">$4.10</div>
+                          </div>
+                          <div class="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                            <div class="text-slate-500 uppercase text-[9px]">Monthly Budget</div>
+                            <div class="font-semibold text-amber-300">$50.00 alert</div>
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -1396,6 +1422,12 @@
             cardPlacement: 'top-left',
           },
           {
+            text: 'Response Style, Live Streaming & Stop: Pick Concise, Standard, or Comprehensive Filing to control length and structure. Follow-up prompts automatically retain prior context in the active Matter or Case Issue, answers stream live as they draft, and clicking Stop ends generation anytime.',
+            targetSelector: '#tour-response-style-selector',
+            openDialog: 'none',
+            cardPlacement: 'top-left',
+          },
+          {
             text: 'Search Matter Record: Toggle exhaustive record search to scan every indexed page across 1,000+ page productions with zero missed hits, while normal turns stay fast within your configured token budget.',
             targetSelector: '#tour-search-record-btn',
             openDialog: 'none',
@@ -1418,7 +1450,7 @@
         category: 'Peer Review',
         points: [
           {
-            text: 'Parallel Second-Chair Review: Before finalizing a response, two independent critics review the initial draft—the Citation & Record Auditor verifies Bates pinpoints and authorities, while Opposing Counsel challenges weak inferences and procedural gaps.',
+            text: 'Parallel Second-Chair Review: Formal drafts are reviewed automatically by two independent critics—the Citation & Record Auditor verifies Bates pinpoints and authorities, while Opposing Counsel challenges weak inferences and procedural gaps. Quick lookups and summaries return fast single-pass answers with one-click Run Peer Review whenever you want full review.',
             targetSelector: '#tour-review-gate',
             openDialog: 'none',
             cardPlacement: 'bottom-right',
@@ -1498,7 +1530,7 @@
             cardPlacement: 'bottom-corner-right',
           },
           {
-            text: 'Privacy & Routing Policies: Choose between Dynamic Smart Routing (local complexity triage) and Force Frontier Reasoning, with built-in on-device PII redaction and an optional Pre-Dispatch Review Gate.',
+            text: 'Privacy, Routing & Monthly Budget: Choose between Dynamic Smart Routing (local complexity triage) and Force Frontier Reasoning, review actual versus estimated token usage and spend per turn, matter, and month, set an optional Monthly Budget alert, and enable the optional Pre-Dispatch Review Gate.',
             targetSelector: '#tour-settings-privacy-panel',
             openDialog: 'settings',
             settingsTab: 'privacy_routing',

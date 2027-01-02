@@ -64,6 +64,67 @@ export class RoutingDebugLogger {
     }
   }
 
+  public updateDecision(decision: RoutingDecisionLog): void {
+    this.db.updateRoutingDebugLog(decision, true);
+    try {
+      this.ensureLogDir();
+      const sanitizedLine = JSON.stringify(this.sanitizeDecisionForExport(decision));
+      if (!fs.existsSync(this.jsonlFilePath)) {
+        fs.writeFileSync(this.jsonlFilePath, `${sanitizedLine}\n`, 'utf8');
+        return;
+      }
+      const raw = fs.readFileSync(this.jsonlFilePath, 'utf8');
+      const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      let replaced = false;
+      const next = lines.map((line) => {
+        try {
+          const parsed = JSON.parse(line) as { id?: string };
+          if (parsed.id === decision.id) {
+            replaced = true;
+            return sanitizedLine;
+          }
+        } catch {
+          // keep unrecognized line
+        }
+        return line;
+      });
+      if (!replaced) {
+        next.push(sanitizedLine);
+      }
+      fs.writeFileSync(this.jsonlFilePath, `${next.join('\n')}\n`, 'utf8');
+    } catch (err) {
+      console.error('Failed updating routing decision in JSONL log:', err);
+    }
+  }
+
+  public deleteDecision(decisionId: string): void {
+    this.db.deleteRoutingDebugLog(decisionId, true);
+    if (!fs.existsSync(this.jsonlFilePath)) {
+      return;
+    }
+    try {
+      const raw = fs.readFileSync(this.jsonlFilePath, 'utf8');
+      const kept = raw
+        .split(/\r?\n/)
+        .filter((line) => line.trim().length > 0)
+        .filter((line) => {
+          try {
+            const parsed = JSON.parse(line) as { id?: string };
+            return parsed.id !== decisionId;
+          } catch {
+            return true;
+          }
+        });
+      fs.writeFileSync(
+        this.jsonlFilePath,
+        kept.length > 0 ? `${kept.join('\n')}\n` : '',
+        'utf8'
+      );
+    } catch (err) {
+      console.error('Failed deleting routing decision from JSONL log:', err);
+    }
+  }
+
   public getLogs(matterId?: string, limit = 50): RoutingDecisionLog[] {
     return this.db.listRoutingDebugLogs(matterId, limit);
   }

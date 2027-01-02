@@ -18,7 +18,9 @@ import {
   ProviderConfig,
   ProviderDriverKind,
   ProviderEnvironmentVariable,
+  ResponseStylePreset,
   SystemPromptSettings,
+  UsageSpendSummary,
 } from '../../shared/types';
 import {
   AlertTriangle,
@@ -160,6 +162,7 @@ interface PromptGovernanceModalProps {
   customMcpServers?: CustomLegalMcpServer[];
   isSampleCaseLoaded?: boolean;
   privacyRoutingSettings?: PrivacyRoutingSettings;
+  usageSummary?: UsageSpendSummary;
   onStartTutorial?: () => void;
   onLoadSampleCase?: () => Promise<void>;
   onCloseSampleCase?: () => Promise<void>;
@@ -282,6 +285,7 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
   onSubscribeSetupTerminal,
   onRefreshAgentConnections,
   privacyRoutingSettings,
+  usageSummary,
   onSavePrivacyRoutingSettings,
   onExportRoutingLogs,
   onClearRoutingLogs,
@@ -4260,6 +4264,155 @@ export const PromptGovernanceModal: React.FC<PromptGovernanceModalProps> = ({
                 </div>
 
                 {/* Audit Bundle Export Section */}
+                <div
+                  id="tour-settings-usage-panel"
+                  className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-4"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-200">
+                        Usage, Spend & Monthly Budget
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Actual provider token counts are recorded per turn (marked Estimated when a CLI assistant omits counts).
+                      </div>
+                    </div>
+                  </div>
+
+                  {usageSummary && (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                      <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                          Current Month ({usageSummary.currentMonthKey})
+                        </div>
+                        <div
+                          className={`text-sm font-semibold mt-1 ${
+                            usageSummary.budgetAlertTriggered
+                              ? 'text-rose-300'
+                              : 'text-emerald-300'
+                          }`}
+                        >
+                          {usageSummary.monthHasEstimated ? 'Est. ' : ''}$
+                          {usageSummary.monthCostUSD.toFixed(4)}
+                        </div>
+                        <div className="text-[10.5px] text-slate-400 mt-0.5">
+                          {(
+                            usageSummary.monthInputTokens +
+                            usageSummary.monthOutputTokens
+                          ).toLocaleString()}{' '}
+                          tokens • {usageSummary.monthTurnCount} turn
+                          {usageSummary.monthTurnCount === 1 ? '' : 's'}
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                          Active Matter Spend
+                        </div>
+                        <div className="text-sm font-semibold text-slate-100 mt-1">
+                          {usageSummary.matterHasEstimated ? 'Est. ' : ''}$
+                          {usageSummary.matterCostUSD.toFixed(4)}
+                        </div>
+                        <div className="text-[10.5px] text-slate-400 mt-0.5">
+                          {(
+                            usageSummary.matterInputTokens +
+                            usageSummary.matterOutputTokens
+                          ).toLocaleString()}{' '}
+                          tokens • {usageSummary.matterTurnCount} turn
+                          {usageSummary.matterTurnCount === 1 ? '' : 's'}
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                          Latest Turn
+                        </div>
+                        <div className="text-sm font-semibold text-slate-100 mt-1">
+                          {usageSummary.latestTurn ? (
+                            <>
+                              {usageSummary.latestTurn.isEstimated ? 'Est. ' : ''}$
+                              {usageSummary.latestTurn.costUSD.toFixed(4)}
+                            </>
+                          ) : (
+                            <span className="text-slate-500">—</span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] text-slate-400 mt-0.5">
+                          {usageSummary.latestTurn
+                            ? `${usageSummary.latestTurn.totalTokens.toLocaleString()} tokens (${usageSummary.latestTurn.isEstimated ? 'Estimated' : 'Actual'})`
+                            : 'No turns recorded yet'}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-200 mb-1">
+                        Monthly Budget Alert ($ USD)
+                      </div>
+                      <div className="text-[11px] text-slate-400 mb-2">
+                        Shows a gentle alert above the composer when monthly spend reaches this amount. Leave blank to disable.
+                      </div>
+                      <input
+                        key={privacyRoutingSettings?.monthlyBudgetUSD ?? 'none'}
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder="e.g. 50"
+                        aria-label="Monthly Budget Alert USD"
+                        defaultValue={
+                          privacyRoutingSettings?.monthlyBudgetUSD != null
+                            ? String(privacyRoutingSettings.monthlyBudgetUSD)
+                            : ''
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        onBlur={(e) => {
+                          const raw = e.target.value.trim();
+                          const num = Number(raw);
+                          if (raw === '' || (Number.isFinite(num) && num <= 0)) {
+                            onSavePrivacyRoutingSettings?.({
+                              monthlyBudgetUSD: null,
+                            });
+                          } else if (Number.isFinite(num) && num > 0) {
+                            onSavePrivacyRoutingSettings?.({
+                              monthlyBudgetUSD: num,
+                            });
+                          }
+                        }}
+                        className="w-40 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-amber-500/60"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="text-xs font-semibold text-slate-200 mb-1">
+                        Default Response Style
+                      </div>
+                      <div className="text-[11px] text-slate-400 mb-2">
+                        Controls default answer length and tone for new prompts (can be adjusted per turn in the composer).
+                      </div>
+                      <select
+                        value={privacyRoutingSettings?.defaultResponseStyle ?? 'standard'}
+                        onChange={(e) =>
+                          onSavePrivacyRoutingSettings?.({
+                            defaultResponseStyle: e.target.value as ResponseStylePreset,
+                          })
+                        }
+                        aria-label="Default Response Style"
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-200 focus:outline-none"
+                      >
+                        <option value="concise">Concise</option>
+                        <option value="standard">Standard</option>
+                        <option value="comprehensive">Comprehensive Filing</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-4">
                   <div>
                     <div className="text-xs font-semibold text-slate-200">

@@ -1,13 +1,17 @@
 import {
   AssembledPromptPreview,
+  LLMConversationMessage,
   LLMProviderId,
   Matter,
   MatterConfidentialEntity,
+  ResponseStylePreset,
   RouteTier,
   RoutingDecisionLog,
+  TaskIntentClass,
 } from '../../../shared/types';
 import { LegalDatabase } from '../../db/database';
 import { AncillaryModelManager } from '../providers/AncillaryModelManager';
+import { getModelPricing } from '../providers/ModelPricing';
 import { OnnxPiiClassifier } from './OnnxPiiClassifier';
 import { OnnxRouterEngine } from './OnnxRouterEngine';
 import { MatterRosterEntity, PiiScrubberVault } from './PiiScrubberVault';
@@ -16,6 +20,7 @@ import { RoutingDebugLogger } from './RoutingDebugLogger';
 export interface RoutingEvaluationResult {
   scrubbedPrompt: string;
   scrubbedCorpus: string;
+  scrubbedHistory: LLMConversationMessage[];
   scrubbedSystemPrompts?: {
     primarySystemPrompt: string;
     citationAuditorSystemPrompt: string;
@@ -53,6 +58,10 @@ export class LocalPrivacyModelRouter {
     matter: Matter;
     userPrompt: string;
     corpusExcerpts?: string;
+    conversationHistory?: LLMConversationMessage[];
+    taskIntent?: TaskIntentClass;
+    responseStyle?: ResponseStylePreset;
+    hasPriorWorkProduct?: boolean;
     systemPrompts?: Pick<
       AssembledPromptPreview,
       'primarySystemPrompt' | 'citationAuditorSystemPrompt' | 'opposingCounselSystemPrompt'
@@ -68,6 +77,10 @@ export class LocalPrivacyModelRouter {
       matter,
       userPrompt,
       corpusExcerpts = '',
+      conversationHistory = [],
+      taskIntent,
+      responseStyle,
+      hasPriorWorkProduct = false,
       systemPrompts,
       documentFilenames = [],
       extraConfidentialEntities = [],
@@ -112,10 +125,15 @@ export class LocalPrivacyModelRouter {
     }
     vault.registerDocumentFilenames(documentFilenames);
 
-    // 2. Fail-closed pinned ONNX PII pass across prompt, corpus, and ALL system prompts
+    // 2. Fail-closed pinned ONNX PII pass across prompt, corpus, prior conversation history, and ALL system prompts
+    const rawHistoryJoined = conversationHistory
+      .map((m) => m.content || '')
+      .filter(Boolean)
+      .join('\n');
     const scanText = [
       userPrompt,
       corpusExcerpts,
+      rawHistoryJoined,
       systemPrompts?.primarySystemPrompt || '',
       systemPrompts?.citationAuditorSystemPrompt || '',
       systemPrompts?.opposingCounselSystemPrompt || '',
@@ -129,10 +147,14 @@ export class LocalPrivacyModelRouter {
       vault.registerMatterRoster(matter, contextualEntities);
     }
 
-    // 3. Anti-mosaic bidirectional scrubbing pass across prompt, discovery excerpts, and ALL system prompts
+    // 3. Anti-mosaic bidirectional scrubbing pass across prompt, discovery excerpts, prior history, and ALL system prompts
     // Scrub corpus first so any custom Bates prefixes discovered via `Bates Range: PREFIX-NNNN`
-    // are registered before scrubbing userPrompt and systemPrompts.
+    // are registered before scrubbing userPrompt, history, and systemPrompts.
     const scrubbedCorpusResult = vault.scrub(corpusExcerpts);
+    const scrubbedHistory: LLMConversationMessage[] = conversationHistory.map((m) => ({
+      role: m.role,
+      content: vault.scrub(m.content || '').scrubbedText,
+    }));
     const scrubbedPromptResult = vault.scrub(userPrompt);
     const scrubbedSystemPrompts = systemPrompts
       ? {
@@ -144,10 +166,13 @@ export class LocalPrivacyModelRouter {
         }
       : undefined;
 
+    const scrubbedHistoryJoined = scrubbedHistory.map((m) => m.content).join('\n\n');
+
     // 4. Fail-closed outbound leak assertion across all scrubbed surfaces
     vault.assertNoLeaks([
       scrubbedPromptResult.scrubbedText,
       scrubbedCorpusResult.scrubbedText,
+      ...scrubbedHistory.map((m) => m.content),
       ...(scrubbedSystemPrompts
         ? [
             scrubbedSystemPrompts.primarySystemPrompt,
@@ -160,18 +185,23 @@ export class LocalPrivacyModelRouter {
     const combinedPiiAudit = vault.buildCombinedAudit(
       scrubbedPromptResult.scrubbedText,
       scrubbedCorpusResult.scrubbedText,
-      scrubbedSystemPrompts?.primarySystemPrompt
+      scrubbedSystemPrompts?.primarySystemPrompt,
+      scrubbedHistoryJoined
     );
 
     // 5. Token metrics estimation (~4 characters per token)
     const rawPromptLength = userPrompt.length;
     const corpusExcerptTokens = Math.ceil(corpusExcerpts.length / 4);
-    const totalInputTokens = Math.ceil((userPrompt.length + corpusExcerpts.length) / 4);
+    const historyTokens = Math.ceil(rawHistoryJoined.length / 4);
+    const totalInputTokens =
+      Math.ceil((userPrompt.length + corpusExcerpts.length) / 4) + historyTokens;
 
     // 6. Deterministic complexity classification (ONNX is PII-only)
     const classification = await this.routerEngine.classify({
       userPrompt,
       corpusExcerpt: corpusExcerpts,
+      hasPriorWorkProduct,
+      taskIntent,
     });
 
     // 7. Policy resolution
@@ -182,8 +212,10 @@ export class LocalPrivacyModelRouter {
 
     // 8. Resolve target model & provider
     const advConfig = this.db.getAdversarialConfig();
-    let selectedModel = overrideModel || advConfig.primaryModel;
-    let selectedProvider: LLMProviderId | undefined = overrideProvider || advConfig.primaryProvider;
+    const frontierModel = overrideModel || advConfig.primaryModel;
+    const frontierProvider: LLMProviderId = overrideProvider || advConfig.primaryProvider;
+    let selectedModel = frontierModel;
+    let selectedProvider: LLMProviderId | undefined = frontierProvider;
 
     if (selectedTier === 'FAST_ECONOMY') {
       const ancillaryManager = AncillaryModelManager.getInstance(this.db);
@@ -192,16 +224,19 @@ export class LocalPrivacyModelRouter {
       selectedProvider = economyResolution.providerId;
     }
 
-    // 9. Cost estimation
-    const frontierRatePer1k = 0.015;
-    const economyRatePer1k = 0.002;
+    // 9. Pricing-table pre-turn cost estimation (reconciled with actual usage after turn finishes)
+    const frontierRatePer1k =
+      getModelPricing(frontierModel, frontierProvider).inputPerMillionUSD / 1000 || 0.015;
+    const selectedRatePer1k =
+      selectedTier === 'FAST_ECONOMY'
+        ? getModelPricing(selectedModel, selectedProvider).inputPerMillionUSD / 1000 || 0.002
+        : frontierRatePer1k;
     const frontierBaselineCostUSD = Number(
       ((totalInputTokens / 1000) * frontierRatePer1k).toFixed(4)
     );
-    const selectedModelCostUSD =
-      selectedTier === 'FAST_ECONOMY'
-        ? Number(((totalInputTokens / 1000) * economyRatePer1k).toFixed(4))
-        : frontierBaselineCostUSD;
+    const selectedModelCostUSD = Number(
+      ((totalInputTokens / 1000) * selectedRatePer1k).toFixed(4)
+    );
     const estimatedSavingsUSD = Number(
       Math.max(0, frontierBaselineCostUSD - selectedModelCostUSD).toFixed(4)
     );
@@ -230,6 +265,8 @@ export class LocalPrivacyModelRouter {
         frontierBaselineCostUSD,
         estimatedSavingsUSD,
       },
+      taskIntent,
+      responseStyle,
       piiAudit: combinedPiiAudit,
     };
 
@@ -242,6 +279,7 @@ export class LocalPrivacyModelRouter {
     return {
       scrubbedPrompt: scrubbedPromptResult.scrubbedText,
       scrubbedCorpus: scrubbedCorpusResult.scrubbedText,
+      scrubbedHistory,
       scrubbedSystemPrompts,
       vault,
       decisionLog,

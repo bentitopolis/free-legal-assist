@@ -7,8 +7,17 @@ import { LegalDatabase } from '../db/database';
 import { PromptAssembler } from '../agent/PromptAssembler';
 import { LegalAgentLoop } from '../agent/LegalAgentLoop';
 import { AdversarialCoordinator } from '../agent/AdversarialCoordinator';
-import { MultiLLMClient } from '../agent/providers/MultiLLMClient';
+import {
+  MultiLLMClient,
+  TurnCancelledError,
+} from '../agent/providers/MultiLLMClient';
 import { CliAgentDriverManager } from '../agent/providers/CliAgentDriverManager';
+import {
+  aggregateUsageCalls,
+  getModelPricing,
+  normalizeProviderUsage,
+} from '../agent/providers/ModelPricing';
+import { buildScopedConversationHistory } from '../agent/ConversationHistoryBuilder';
 import { MatterFolderWatcher } from '../tools/MatterFolderWatcher';
 import { LegalToolExecutor } from '../tools/LegalToolExecutor';
 import {
@@ -1109,6 +1118,9 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     expect(combinedText).toContain('Tracked Changes');
     expect(combinedText).toContain('Search Matter Record');
     expect(combinedText).toContain('Scanned / No Text Layer');
+    expect(combinedText).toContain('Concise');
+    expect(combinedText).toContain('Run Peer Review');
+    expect(combinedText).toContain('Monthly Budget');
 
     expect(combinedText.toLowerCase()).not.toContain('quiet');
     expect(combinedText.toLowerCase()).not.toContain('vertically resizable');
@@ -3193,5 +3205,1183 @@ describe('LexHarness: Practitioner Profiles, Matter Settings, Legal MCP Toolsets
     } finally {
       fs.rmSync(syncRoot, { recursive: true, force: true });
     }
+  });
+
+  it('passes scoped multi-turn conversation history within a Matter/Case Issue and summarizes older turns within budget (Issue #22)', async () => {
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const now = Date.now();
+    // Create a sibling Case Issue whose turns MUST NOT leak into primary matter history
+    db.insertIssue({
+      id: 'issue-sibling-secret',
+      matterId: matter.id,
+      title: 'Sibling Bail Strategy',
+      practiceArea: 'vt_bail_conditions',
+      status: 'open',
+      createdAt: new Date(now - 5000).toISOString(),
+      updatedAt: new Date(now - 5000).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-primary-1',
+      matterId: matter.id,
+      role: 'user',
+      content: 'Draft an Article 11 motion challenging the exit order at 23:16:42.',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 4000).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-primary-2',
+      matterId: matter.id,
+      role: 'assistant',
+      content: '## Section I\nExit order analysis.\n\n## Section II\nConsole search under State v. Bauder.',
+      category: 'WORK_PRODUCT',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 3000).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-issue-only',
+      matterId: matter.id,
+      issueId: 'issue-sibling-secret',
+      role: 'user',
+      content: 'CONFIDENTIAL_SIBLING_ISSUE_MARKER_XYZ',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 2000).toISOString(),
+    });
+    // Also ensure error cards are excluded from history
+    db.insertMessage({
+      id: 'msg-error-card',
+      matterId: matter.id,
+      role: 'assistant',
+      content: '### Model Call Error — CLAUDE (claude-sonnet-5-5)\n\nFailed.',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 1000).toISOString(),
+    });
+
+    // Primary matter scoping includes primary turns and excludes sibling Case Issue turns;
+    // buildScopedConversationHistory filters out synthetic Model Call Error cards.
+    const primaryMsgs = db.listWorkstreamMessages(matter.id, undefined);
+    const primaryIds = primaryMsgs.map((m) => m.id);
+    expect(primaryIds).toContain('msg-primary-1');
+    expect(primaryIds).toContain('msg-primary-2');
+    expect(primaryIds).not.toContain('msg-issue-only');
+    const primaryHistory = buildScopedConversationHistory(primaryMsgs);
+    expect(primaryHistory.messages.some((m) => m.content.includes('Model Call Error'))).toBe(false);
+
+    // Case Issue scoping includes only that Case Issue
+    const siblingMsgs = db.listWorkstreamMessages(matter.id, 'issue-sibling-secret');
+    expect(siblingMsgs.map((m) => m.id)).toEqual(['msg-issue-only']);
+
+    // Verify forked Case Issue inherits checkpoint history cleanly
+    const forked = db.forkIssue({
+      matterId: matter.id,
+      sourceIssueId: null,
+      title: 'Forked Art. 11 Branch',
+    });
+    const forkedHistory = buildScopedConversationHistory(
+      db.listWorkstreamMessages(matter.id, forked.id)
+    );
+    expect(forkedHistory.hasPriorWorkProduct).toBe(true);
+    expect(forkedHistory.messages.some((m) => m.content.includes('State v. Bauder'))).toBe(true);
+
+    // Verify LegalAgentLoop forwards scoped conversationHistory to generateText and never leaks sibling issue
+    let capturedHistoryText = '';
+    const fakeLlm = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeLlm.hasLiveCredentials = () => true;
+    fakeLlm.generateText = vi.fn(async (req: { conversationHistory?: Array<{ role: string; content: string }> }) => {
+      capturedHistoryText = (req.conversationHistory || []).map((m) => m.content).join('\n');
+      return {
+        text: 'Tightened Section II focusing on State v. Bauder exigency [STATE-BWC-0009].',
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 300,
+          cachedTokens: 400,
+          totalTokens: 1500,
+          estimatedCostUSD: 0.006,
+          isEstimated: false,
+        },
+      };
+    });
+    const loop = new LegalAgentLoop(db, { llmClient: fakeLlm });
+    const turn = await loop.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Tighten section II',
+      overrideReviewMode: 'direct_bypass',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+    });
+    expect(capturedHistoryText).toContain('Exit order analysis');
+    expect(capturedHistoryText).toContain('State v. Bauder');
+    expect(capturedHistoryText).not.toContain('CONFIDENTIAL_SIBLING_ISSUE_MARKER_XYZ');
+    expect(capturedHistoryText).not.toContain('Model Call Error');
+    expect(turn.assistantMessage.taskIntent).toBe('formal_draft');
+    expect(turn.assistantMessage.routeTier).toBe('FRONTIER_REASONING');
+
+    // Sliding token budget summarizes older turns when exceeding maxTokens
+    const manyMessages = Array.from({ length: 12 }, (_, idx) => ({
+      id: `hist-${idx}`,
+      matterId: matter.id,
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `Turn ${idx}: ${'Detailed legal argument text regarding suppression precedent. '.repeat(35)}`,
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now + idx * 1000).toISOString(),
+    }));
+    const windowed = buildScopedConversationHistory(manyMessages, { maxTokens: 1500 });
+    expect(windowed.summarizedEarlierCount).toBeGreaterThan(0);
+    expect(windowed.messages[0].role).toBe('user');
+    expect(windowed.messages[0].content).toContain('[PRIOR WORKSTREAM SUMMARY');
+    expect(windowed.messages[windowed.messages.length - 1].role).toBe('assistant');
+  });
+
+  it('streams SSE chunks and captures real token usage for Anthropic, OpenAI, and Gemini plus CLI NDJSON parsers (Issue #22)', async () => {
+    const client = new MultiLLMClient(db);
+    db.saveProviderCredential({ providerId: 'anthropic', apiKey: 'sk-ant-test' });
+    db.saveProviderCredential({ providerId: 'openai', apiKey: 'sk-oai-test' });
+    db.saveProviderCredential({ providerId: 'gemini', apiKey: 'gm-test' });
+
+    const makeSseResponse = (events: string[]) => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const evt of events) {
+            controller.enqueue(encoder.encode(`${evt}\n\n`));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      // 1. Anthropic SSE streaming + separate cache tokens normalization
+      globalThis.fetch = vi.fn(async () =>
+        makeSseResponse([
+          `data: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 10, output_tokens: 0 } } })}`,
+          `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello ' } })}`,
+          `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Counsel' } })}`,
+          `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 25 } })}`,
+        ])
+      ) as typeof fetch;
+
+      const antChunks: string[] = [];
+      const antRes = await client.generateText({
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => antChunks.push(c),
+      });
+      expect(antChunks).toEqual(['Hello ', 'Counsel']);
+      expect(antRes.text).toBe('Hello Counsel');
+      expect(antRes.usage?.isEstimated).toBe(false);
+      expect(antRes.usage?.inputTokens).toBe(160);
+      expect(antRes.usage?.cachedTokens).toBe(50);
+      expect(antRes.usage?.outputTokens).toBe(25);
+      expect(antRes.usage?.totalTokens).toBe(185);
+
+      // 2. OpenAI SSE streaming + inclusive prompt_tokens normalization
+      globalThis.fetch = vi.fn(async () =>
+        makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Part 1 ' } }] })}`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Part 2' }, finish_reason: 'stop' }] })}`,
+          `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 200, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 80 } } })}`,
+          'data: [DONE]',
+        ])
+      ) as typeof fetch;
+
+      const oaiChunks: string[] = [];
+      const oaiRes = await client.generateText({
+        provider: 'openai',
+        model: 'gpt-6-luna',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => oaiChunks.push(c),
+      });
+      expect(oaiChunks).toEqual(['Part 1 ', 'Part 2']);
+      expect(oaiRes.usage?.isEstimated).toBe(false);
+      expect(oaiRes.usage?.inputTokens).toBe(200);
+      expect(oaiRes.usage?.cachedTokens).toBe(80);
+      expect(oaiRes.usage?.outputTokens).toBe(40);
+      expect(oaiRes.usage?.totalTokens).toBe(240);
+
+      // 3. Gemini SSE streaming + usageMetadata normalization
+      globalThis.fetch = vi.fn(async () =>
+        makeSseResponse([
+          `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Gem ' }] } }] })}`,
+          `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Output' }] } }], usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 50, cachedContentTokenCount: 100 } })}`,
+        ])
+      ) as typeof fetch;
+
+      const gemChunks: string[] = [];
+      const gemRes = await client.generateText({
+        provider: 'gemini',
+        model: 'gemini-4-argon',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => gemChunks.push(c),
+      });
+      expect(gemChunks).toEqual(['Gem ', 'Output']);
+      expect(gemRes.usage?.isEstimated).toBe(false);
+      expect(gemRes.usage?.inputTokens).toBe(300);
+      expect(gemRes.usage?.cachedTokens).toBe(100);
+      expect(gemRes.usage?.outputTokens).toBe(50);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 4. CLI NDJSON parsers
+    const claudeDelta = CliAgentDriverManager.parseClaudeStreamJsonLine(
+      JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Drafting ' } } }),
+      'claude-sonnet-5-5'
+    );
+    expect(claudeDelta.isJsonEvent).toBe(true);
+    expect(claudeDelta.textDelta).toBe('Drafting ');
+
+    const claudeResult = CliAgentDriverManager.parseClaudeStreamJsonLine(
+      JSON.stringify({
+        type: 'result',
+        result: 'Drafting done',
+        total_cost_usd: 0.0123,
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 0 },
+      }),
+      'claude-sonnet-5-5'
+    );
+    expect(claudeResult.fullText).toBe('Drafting done');
+    expect(claudeResult.usage?.estimatedCostUSD).toBe(0.0123);
+    expect(claudeResult.usage?.inputTokens).toBe(130);
+
+    const codexUsage = CliAgentDriverManager.parseCodexJsonLine(
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 100 } }),
+      'gpt-6-luna'
+    );
+    expect(codexUsage.usage?.inputTokens).toBe(500);
+    expect(codexUsage.usage?.cachedTokens).toBe(200);
+    expect(codexUsage.usage?.isEstimated).toBe(false);
+
+    const plainLine = CliAgentDriverManager.parseClaudeStreamJsonLine('plain text fallback', 'claude-sonnet-5-5');
+    expect(plainLine.isJsonEvent).toBe(false);
+    const agyLine = CliAgentDriverManager.parseAgyStreamJsonLine(
+      JSON.stringify({ delta: { text: 'agy chunk' }, usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 10 } }),
+      'gemini-4-argon'
+    );
+    expect(agyLine.textDelta).toBe('agy chunk');
+    expect(agyLine.usage?.totalTokens).toBe(50);
+  });
+
+  it('handles turn cancellation cleanly: rolls back pre-output aborts and preserves partial streamed drafts (Issue #22)', async () => {
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const beforeCount = db.listWorkstreamMessages(matter.id).length;
+
+    // 1. Pre-output cancellation leaves zero orphaned messages
+    const abortEmpty = new AbortController();
+    const fakeEmptyLlm = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeEmptyLlm.hasLiveCredentials = () => true;
+    fakeEmptyLlm.generateText = vi.fn(async (req: { signal?: AbortSignal }) => {
+      abortEmpty.abort();
+      if (req.signal?.aborted) throw new TurnCancelledError();
+      return { text: '', usedLiveApi: true, providerUsed: 'claude-cli', modelUsed: 'claude-sonnet-5-5' };
+    });
+    const loopEmpty = new LegalAgentLoop(db, { llmClient: fakeEmptyLlm });
+    const cancelledEmpty = await loopEmpty.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Draft suppression argument to cancel before output.',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+      signal: abortEmpty.signal,
+    });
+    expect(cancelledEmpty.cancelled).toBe(true);
+    expect(cancelledEmpty.hadPartialOutput).toBe(false);
+    expect(db.listWorkstreamMessages(matter.id).length).toBe(beforeCount);
+
+    // 2. Mid-stream cancellation persists rehydrated partial draft with wasCancelled: true
+    const abortPartial = new AbortController();
+    const emittedChunks: string[] = [];
+    const fakePartialLlm = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakePartialLlm.hasLiveCredentials = () => true;
+    fakePartialLlm.generateText = vi.fn(async (req: { onChunk?: (c: string) => void; signal?: AbortSignal }) => {
+      req.onChunk?.('Partial analysis for [CLIENT_DEFEND');
+      req.onChunk?.('ANT_1] before stop.');
+      abortPartial.abort();
+      throw new TurnCancelledError();
+    });
+    const loopPartial = new LegalAgentLoop(db, { llmClient: fakePartialLlm });
+    const cancelledPartial = await loopPartial.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Draft suppression argument for Marcus Thorne to cancel mid-stream.',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+      signal: abortPartial.signal,
+      onStreamChunk: (evt) => emittedChunks.push(evt.delta),
+    });
+    expect(cancelledPartial.cancelled).toBe(true);
+    expect(cancelledPartial.hadPartialOutput).toBe(true);
+    expect(cancelledPartial.assistantMessage.wasCancelled).toBe(true);
+    expect(cancelledPartial.assistantMessage.content).toContain('Marcus Thorne');
+    expect(cancelledPartial.assistantMessage.content).not.toContain('[CLIENT_DEFENDANT_1]');
+    expect(emittedChunks.join('')).toContain('Marcus Thorne');
+    expect(emittedChunks.join('')).not.toContain('[CLIENT_DEFEND');
+
+    // 3. Real child-process cancellation kills subprocess promptly with TurnCancelledError
+    const procAbort = new AbortController();
+    const startMs = Date.now();
+    const timer = setTimeout(() => procAbort.abort(), 50);
+    try {
+      await expect(
+        (CliAgentDriverManager as any).spawnWithStdin(
+          process.execPath,
+          ['-e', 'setTimeout(() => {}, 10000)'],
+          '',
+          process.env,
+          undefined,
+          10000,
+          { signal: procAbort.signal }
+        )
+      ).rejects.toThrow(TurnCancelledError);
+      expect(Date.now() - startMs).toBeLessThan(2000);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  it('triages lookup/extract and summarize/advisory prompts to fast single-pass turns with one-click Peer Review escalation and concise style directive (Issue #22)', async () => {
+    expect(MultiLLMClient.classifyTaskIntent('Find all dates mentioning the ankle injury')).toBe('lookup_extract');
+    expect(MultiLLMClient.classifyTaskIntent('List all references to bank statements in Exhibit A')).toBe('lookup_extract');
+    expect(MultiLLMClient.classifyTaskIntent('Summarize Exhibit 3 in 5 bullets')).toBe('summarize_advisory');
+    expect(MultiLLMClient.classifyTaskIntent('Draft a Motion to Suppress under Article 11')).toBe('formal_draft');
+    expect(MultiLLMClient.classifyTaskIntent('Tighten section II', { hasPriorWorkProduct: true })).toBe('formal_draft');
+    expect(MultiLLMClient.classifyTaskIntent('Remove the second count')).toBe('formal_draft');
+
+    // PromptAssembler injects style directives
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const settings = db.getSystemPromptSettings();
+    const concisePrompt = PromptAssembler.assembleForMatter(settings, matter, undefined, {
+      responseStyle: 'concise',
+      taskIntent: 'lookup_extract',
+    }).primarySystemPrompt;
+    expect(concisePrompt).toContain('Concise Mode');
+    expect(concisePrompt).toContain('Task Shape Guidance');
+
+    const compPrompt = PromptAssembler.assembleForMatter(settings, matter, undefined, {
+      responseStyle: 'comprehensive',
+      taskIntent: 'formal_draft',
+    }).primarySystemPrompt;
+    expect(compPrompt).toContain('Comprehensive Filing Mode');
+
+    // Live single-pass lookup executes ONLY 1 LLM call even in multi_llm_default mode and does not overwrite Work Product
+    let callIdx = 0;
+    const versionsBefore = db.listDocumentVersions(matter.id).length;
+    const fakeLlm = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeLlm.hasLiveCredentials = () => true;
+    fakeLlm.generateText = vi.fn(async () => {
+      callIdx++;
+      if (callIdx === 1) {
+        return {
+          text: '- **Affidavit** [STATE-0003]: No reference to bank statements.',
+          usedLiveApi: true,
+          providerUsed: 'claude-cli',
+          modelUsed: 'claude-sonnet-5-5',
+          usage: {
+            inputTokens: 400,
+            outputTokens: 60,
+            cachedTokens: 0,
+            totalTokens: 460,
+            estimatedCostUSD: 0.0021,
+            isEstimated: false,
+          },
+        };
+      }
+      return {
+        text: JSON.stringify({
+          verdict: 'APPROVE',
+          severity: 'NONE',
+          objections: [],
+          dissentingConsiderations: 'Single-pass lookup verified.',
+        }),
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+        usage: {
+          inputTokens: 300,
+          outputTokens: 40,
+          cachedTokens: 0,
+          totalTokens: 340,
+          estimatedCostUSD: 0.0015,
+          isEstimated: false,
+        },
+      };
+    });
+
+    const loop = new LegalAgentLoop(db, { llmClient: fakeLlm });
+    const lookupTurn = await loop.runTurn({
+      matterId: matter.id,
+      userPrompt: 'List all references to bank statements in Exhibit A',
+      responseStyle: 'concise',
+      overrideReviewMode: 'multi_llm_default',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+    });
+    expect(callIdx).toBe(1);
+    expect(lookupTurn.assistantMessage.adversarialReviews).toHaveLength(0);
+    expect(lookupTurn.assistantMessage.category).toBe('ADVISORY');
+    expect(lookupTurn.assistantMessage.taskIntent).toBe('lookup_extract');
+    expect(lookupTurn.assistantMessage.responseStyle).toBe('concise');
+    expect(db.listDocumentVersions(matter.id).length).toBe(versionsBefore);
+    const ledgerCountAfterTurn = db.getUsageSpendSummary(matter.id).monthTurnCount;
+
+    // On-demand retryMessageReview escalates that single-pass answer to Peer Review
+    const escalated = await loop.retryMessageReview({
+      matterId: matter.id,
+      messageId: lookupTurn.assistantMessage.id,
+    });
+    expect(escalated.adversarialReviews.length).toBe(2);
+    expect(escalated.adversarialReviews.every((r) => r.status === 'COMPLETED')).toBe(true);
+    // Ledger row MUST be merged in place without inflating turn count
+    expect(db.getUsageSpendSummary(matter.id).monthTurnCount).toBe(ledgerCountAfterTurn);
+    expect(
+      db.listTurnUsage({ matterId: matter.id }).filter((r) => r.messageId === lookupTurn.assistantMessage.id)
+    ).toHaveLength(1);
+    if (lookupTurn.assistantMessage.routingLogId) {
+      const reconciledLog = db.getRoutingDebugLog(lookupTurn.assistantMessage.routingLogId);
+      expect(reconciledLog?.actualUsage?.callCount).toBe(3);
+      expect(reconciledLog?.usageCalls?.length).toBe(3);
+    }
+  });
+
+  it('normalizes token pricing, persists monthly/matter spend ledger across matter deletion, and triggers monthly budget alerts (Issue #22)', () => {
+    const ant = normalizeProviderUsage({
+      provider: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      convention: 'anthropic',
+      rawInputTokens: 1000,
+      cacheReadTokens: 2000,
+      cacheCreationTokens: 500,
+      rawOutputTokens: 1000,
+    });
+    expect(ant.inputTokens).toBe(3500);
+    expect(ant.cachedTokens).toBe(2000);
+    expect(ant.totalTokens).toBe(4500);
+    expect(ant.isEstimated).toBe(false);
+
+    const oai = normalizeProviderUsage({
+      provider: 'openai',
+      model: 'gpt-6-luna',
+      convention: 'openai',
+      rawInputTokens: 3500,
+      cacheReadTokens: 2000,
+      rawOutputTokens: 1000,
+    });
+    expect(oai.inputTokens).toBe(3500);
+    expect(oai.cachedTokens).toBe(2000);
+    expect(oai.totalTokens).toBe(4500);
+
+    const agg = aggregateUsageCalls(
+      [
+        {
+          role: 'primary',
+          provider: 'claude-cli',
+          model: 'claude-sonnet-5-5',
+          inputTokens: 1000,
+          outputTokens: 200,
+          cachedTokens: 0,
+          costUSD: 0.006,
+          isEstimated: false,
+        },
+        {
+          role: 'citation_auditor',
+          provider: 'codex-cli',
+          model: 'gpt-6-luna',
+          inputTokens: 800,
+          outputTokens: 150,
+          cachedTokens: 0,
+          costUSD: 0.0035,
+          isEstimated: true,
+        },
+      ],
+      'claude-cli',
+      'claude-sonnet-5-5'
+    );
+    expect(agg.totalTokens).toBe(2150);
+    expect(agg.isEstimated).toBe(true);
+    expect(agg.callCount).toBe(2);
+
+    const now = new Date('2027-01-15T12:00:00Z');
+    db.savePrivacyRoutingSettings({ monthlyBudgetUSD: 5 });
+    db.insertTurnUsage({
+      id: 'usage-m1-jan',
+      matterId: 'matter-vt-state-v-thorne',
+      provider: 'claude-cli',
+      model: 'claude-sonnet-5-5',
+      taskIntent: 'formal_draft',
+      responseStyle: 'standard',
+      inputTokens: 10000,
+      outputTokens: 5000,
+      cachedTokens: 1000,
+      totalTokens: 15000,
+      costUSD: 3.25,
+      isEstimated: false,
+      callCount: 3,
+      createdAt: '2027-01-10T10:00:00Z',
+    });
+    db.insertTurnUsage({
+      id: 'usage-m2-jan',
+      matterId: 'matter-apex-meridian',
+      provider: 'codex-cli',
+      model: 'gpt-6-luna',
+      taskIntent: 'summarize_advisory',
+      responseStyle: 'concise',
+      inputTokens: 4000,
+      outputTokens: 1000,
+      cachedTokens: 0,
+      totalTokens: 5000,
+      costUSD: 2.1,
+      isEstimated: true,
+      callCount: 1,
+      createdAt: '2027-01-12T10:00:00Z',
+    });
+    db.insertTurnUsage({
+      id: 'usage-prev-month',
+      matterId: 'matter-vt-state-v-thorne',
+      provider: 'claude-cli',
+      model: 'claude-sonnet-5-5',
+      taskIntent: 'formal_draft',
+      responseStyle: 'standard',
+      inputTokens: 5000,
+      outputTokens: 1000,
+      cachedTokens: 0,
+      totalTokens: 6000,
+      costUSD: 10,
+      isEstimated: false,
+      callCount: 2,
+      createdAt: '2026-12-15T10:00:00Z',
+    });
+
+    const summary = db.getUsageSpendSummary('matter-vt-state-v-thorne', now);
+    expect(summary.currentMonthKey).toBe('2027-01');
+    expect(summary.monthCostUSD).toBeCloseTo(5.35, 4);
+    expect(summary.monthHasEstimated).toBe(true);
+    expect(summary.matterCostUSD).toBeCloseTo(13.25, 4);
+    expect(summary.budgetAlertTriggered).toBe(true);
+    expect(summary.budgetPercentUsed).toBeCloseTo(107, 1);
+
+    // Deleting a matter MUST preserve monthly spend ledger
+    db.deleteMatter('matter-apex-meridian');
+    const summaryAfterDelete = db.getUsageSpendSummary('matter-vt-state-v-thorne', now);
+    expect(summaryAfterDelete.monthCostUSD).toBeCloseTo(5.35, 4);
+
+    // Saving monthlyBudgetUSD: 0 normalizes to null consistently with disabled alerts
+    const savedZero = db.savePrivacyRoutingSettings({ monthlyBudgetUSD: 0 });
+    expect(savedZero.monthlyBudgetUSD).toBeNull();
+    expect(db.getPrivacyRoutingSettings().monthlyBudgetUSD).toBeNull();
+    expect(db.getUsageSpendSummary('matter-vt-state-v-thorne', now).monthlyBudgetUSD).toBeNull();
+
+    // Non-Gemini *pro* models must NOT be priced at Gemini rates
+    const o1ProRates = getModelPricing('o1-pro', 'openai');
+    expect(o1ProRates.inputPerMillionUSD).toBe(5);
+    const sonarProRates = getModelPricing('sonar-pro', 'openrouter');
+    expect(sonarProRates.inputPerMillionUSD).toBe(2.5);
+  });
+
+  it('kills SIGTERM-ignoring child processes via SIGKILL and decodes split UTF-8 chunks cleanly (PR #38 regression)', async () => {
+    // 1. Multi-byte UTF-8 legal characters split across stdout write chunks
+    const emitted: string[] = [];
+    const utf8Out = await (CliAgentDriverManager as any).spawnWithStdin(
+      process.execPath,
+      [
+        '-e',
+        'const b = Buffer.from("§ 12 ¶¶ 1–4 — “quote”", "utf8"); for (let i = 0; i < b.length; i += 2) { process.stdout.write(b.subarray(i, i + 2)); }',
+      ],
+      '',
+      process.env,
+      undefined,
+      5000,
+      {
+        onStdoutChunk: (chunk: string) => emitted.push(chunk),
+      }
+    );
+    expect(utf8Out).toBe('§ 12 ¶¶ 1–4 — “quote”');
+    expect(emitted.join('')).toBe('§ 12 ¶¶ 1–4 — “quote”');
+    expect(emitted.join('')).not.toContain('\uFFFD');
+
+    // 2. SIGTERM-ignoring subprocess MUST be terminated by SIGKILL escalation
+    if (process.platform !== 'win32') {
+      const pidFile = path.join(os.tmpdir(), `lexharness-sigkill-${Date.now()}.pid`);
+      const abort = new AbortController();
+      const procPromise = (CliAgentDriverManager as any).spawnWithStdin(
+        process.execPath,
+        [
+          '-e',
+          `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, 30000);`,
+        ],
+        '',
+        process.env,
+        undefined,
+        10_000,
+        {
+          signal: abort.signal,
+          onStdoutChunk: (c: string) => {
+            if (c.includes('READY')) {
+              setTimeout(() => abort.abort(), 30);
+            }
+          },
+        }
+      );
+
+      await expect(procPromise).rejects.toThrow(TurnCancelledError);
+      const childPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      expect(childPid).toBeGreaterThan(0);
+
+      // Wait past the 1.5s SIGKILL escalation timer and verify child PID is truly dead
+      await new Promise((r) => setTimeout(r, 1900));
+      let alive = true;
+      try {
+        process.kill(childPid, 0);
+      } catch (e: any) {
+        if (e?.code === 'ESRCH') alive = false;
+      }
+      try {
+        fs.unlinkSync(pidFile);
+      } catch {
+        // ignore
+      }
+      expect(alive).toBe(false);
+    }
+  }, 15_000);
+
+  it('hardens CLI NDJSON parsers/runners (is_error, stdin prompt, fallback reset, Agy candidates, Codex items) (PR #38 regression)', async () => {
+    // 1. Parser edge cases
+    const claudeErr = CliAgentDriverManager.parseClaudeStreamJsonLine(
+      JSON.stringify({ type: 'result', is_error: true, result: 'Authentication expired' }),
+      'claude-sonnet-5-5'
+    );
+    expect(claudeErr.isError).toBe(true);
+    expect(claudeErr.isResult).toBe(true);
+    expect(claudeErr.errorMessage).toContain('Authentication expired');
+
+    const codexUpdated = CliAgentDriverManager.parseCodexJsonLine(
+      JSON.stringify({ type: 'item.updated', item: { type: 'agent_message', text: 'Working...' } }),
+      'gpt-6-luna'
+    );
+    expect(codexUpdated.fullText).toBe('Working...');
+
+    const codexFailed = CliAgentDriverManager.parseCodexJsonLine(
+      JSON.stringify({ type: 'turn.failed', error: { message: 'Quota exceeded' } }),
+      'gpt-6-luna'
+    );
+    expect(codexFailed.isError).toBe(true);
+    expect(codexFailed.errorMessage).toContain('Quota exceeded');
+
+    const agyCandidates = CliAgentDriverManager.parseAgyStreamJsonLine(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ thought: true, text: 'secret reasoning' }, { text: 'Public answer' }] } }],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, thoughtsTokenCount: 30 },
+      }),
+      'gemini-4-argon'
+    );
+    expect(agyCandidates.textDelta).toBe('Public answer');
+    expect(agyCandidates.usage?.outputTokens).toBe(50);
+
+    // 2. Claude pipes userPrompt via stdin (not argv) and throws on is_error result
+    const resolveSpy = vi
+      .spyOn(CliAgentDriverManager, 'resolveBinaryPath')
+      .mockReturnValue('/usr/local/bin/claude');
+    let capturedArgs: string[] = [];
+    let capturedStdin = '';
+    const spawnSpy = vi
+      .spyOn(CliAgentDriverManager as any, 'spawnWithStdin')
+      .mockImplementation(async (...callArgs: any[]) => {
+        const [, args, stdinText, , , , opts] = callArgs;
+        capturedArgs = args;
+        capturedStdin = stdinText;
+        opts?.onStdoutChunk?.(
+          `${JSON.stringify({ type: 'result', is_error: true, result: 'Invalid API key' })}\n`
+        );
+        return '';
+      });
+    try {
+      await expect(
+        CliAgentDriverManager.runCliTurn({
+          providerId: 'claude-cli',
+          model: 'claude-sonnet-5-5',
+          systemPrompt: 'sys',
+          userPrompt: 'UNIQUE_PROMPT_BODY_STDIN_ONLY',
+        })
+      ).rejects.toThrow(/Invalid API key/i);
+      expect(capturedStdin).toBe('UNIQUE_PROMPT_BODY_STDIN_ONLY');
+      expect(capturedArgs.join(' ')).not.toContain('UNIQUE_PROMPT_BODY_STDIN_ONLY');
+    } finally {
+      resolveSpy.mockRestore();
+      spawnSpy.mockRestore();
+    }
+
+    // 3. Antigravity falls back to text format when stream-json emits unrecognized JSON
+    const agyResolveSpy = vi
+      .spyOn(CliAgentDriverManager, 'resolveBinaryPath')
+      .mockReturnValue('/usr/local/bin/agy');
+    let agyCalls = 0;
+    const agySpawnSpy = vi
+      .spyOn(CliAgentDriverManager as any, 'spawnWithStdin')
+      .mockImplementation(async (...callArgs: any[]) => {
+        const [, args, , , , , opts] = callArgs;
+        agyCalls++;
+        if (args.includes('stream-json')) {
+          opts?.onStdoutChunk?.(`${JSON.stringify({ event: 'unknown_schema', foo: 1 })}\n`);
+          return JSON.stringify({ event: 'unknown_schema', foo: 1 });
+        }
+        opts?.onStdoutChunk?.('Fallback plain text answer');
+        return 'Fallback plain text answer';
+      });
+    try {
+      const agyOut = await CliAgentDriverManager.runCliTurn({
+        providerId: 'agy-acp',
+        model: 'gemini-4-argon',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+      });
+      expect(agyCalls).toBe(2);
+      expect(agyOut).toBe('Fallback plain text answer');
+    } finally {
+      agyResolveSpy.mockRestore();
+      agySpawnSpy.mockRestore();
+    }
+
+    // 4. Codex resets live stream when a second agent_message arrives after an MCP tool call
+    const codexResolveSpy = vi
+      .spyOn(CliAgentDriverManager, 'resolveBinaryPath')
+      .mockReturnValue('/usr/local/bin/codex');
+    const codexResets: number[] = [];
+    const codexChunks: string[] = [];
+    const codexSpawnSpy = vi
+      .spyOn(CliAgentDriverManager as any, 'spawnWithStdin')
+      .mockImplementation(async (...callArgs: any[]) => {
+        const [, , , , , , opts] = callArgs;
+        opts?.onStdoutChunk?.(
+          `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Checking MCP...' } })}\n` +
+            `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Final verified answer.' } })}\n`
+        );
+        return '';
+      });
+    try {
+      const codexOut = await CliAgentDriverManager.runCliTurn({
+        providerId: 'codex-cli',
+        model: 'gpt-6-luna',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => codexChunks.push(c),
+        onStreamReset: () => codexResets.push(1),
+      });
+      expect(codexResets.length).toBe(1);
+      expect(codexChunks[codexChunks.length - 1]).toBe('Final verified answer.');
+      expect(codexOut).toBe('Final verified answer.');
+    } finally {
+      codexResolveSpy.mockRestore();
+      codexSpawnSpy.mockRestore();
+    }
+  });
+
+  it('handles Anthropic SSE errors, Gemini thought parts/tokens, multi-line SSE data, and streaming OpenAI continuations (PR #38 regression)', async () => {
+    const client = new MultiLLMClient(db);
+    db.saveProviderCredential({ providerId: 'anthropic', apiKey: 'sk-ant-test' });
+    db.saveProviderCredential({ providerId: 'openai', apiKey: 'sk-oai-test' });
+    db.saveProviderCredential({ providerId: 'gemini', apiKey: 'gm-test' });
+
+    const makeSse = (blocks: string[]) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            const enc = new TextEncoder();
+            for (const b of blocks) controller.enqueue(enc.encode(`${b}\n\n`));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+
+    const origFetch = globalThis.fetch;
+    try {
+      // 1. Anthropic SSE error event throws instead of returning truncated draft
+      globalThis.fetch = vi.fn(async () =>
+        makeSse([
+          `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Partial' } })}`,
+          `data: ${JSON.stringify({ type: 'error', error: { message: 'overloaded_error' } })}`,
+        ])
+      ) as typeof fetch;
+      await expect(
+        client.generateText({
+          provider: 'anthropic',
+          model: 'claude-sonnet-5-5',
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+          onChunk: () => {},
+        })
+      ).rejects.toThrow(/overloaded_error/i);
+
+      // 2. Gemini skips thought: true parts and bills thoughtsTokenCount
+      globalThis.fetch = vi.fn(async () =>
+        makeSse([
+          `data: ${JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, text: 'INTERNAL_THOUGHT_MUST_NOT_LEAK' },
+                    { text: 'Visible legal answer' },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: {
+              promptTokenCount: 120,
+              candidatesTokenCount: 30,
+              thoughtsTokenCount: 70,
+              cachedContentTokenCount: 20,
+            },
+          })}`,
+        ])
+      ) as typeof fetch;
+      const gemChunks: string[] = [];
+      const gemRes = await client.generateText({
+        provider: 'gemini',
+        model: 'gemini-4-argon',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => gemChunks.push(c),
+      });
+      expect(gemRes.text).toBe('Visible legal answer');
+      expect(gemChunks.join('')).not.toContain('INTERNAL_THOUGHT_MUST_NOT_LEAK');
+      expect(gemRes.usage?.outputTokens).toBe(100);
+
+      // 3. Multi-line SSE data block + OpenAI streaming continuation on finish_reason=length
+      let oaiReqCount = 0;
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        oaiReqCount++;
+        const body = JSON.parse(String(init?.body || '{}'));
+        expect(body.stream).toBe(true);
+        if (oaiReqCount === 1) {
+          const line1 = `data: {"choices":[{"delta":`;
+          const line2 = `data: {"content":"First half"},"finish_reason":"length"}]}`;
+          return makeSse([
+            `${line1}\n${line2}`,
+            `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 50 } })}`,
+          ]);
+        }
+        return makeSse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Second half' }, finish_reason: 'stop' }] })}`,
+          `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 150, completion_tokens: 25 } })}`,
+        ]);
+      }) as typeof fetch;
+      const oaiChunks: string[] = [];
+      const oaiRes = await client.generateText({
+        provider: 'openai',
+        model: 'gpt-6-luna',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        onChunk: (c) => oaiChunks.push(c),
+      });
+      expect(oaiReqCount).toBe(2);
+      expect(oaiRes.text).toBe('First half\nSecond half');
+      expect(oaiChunks.join('')).toBe('First half\nSecond half');
+      expect(oaiRes.usage?.inputTokens).toBe(250);
+      expect(oaiRes.usage?.outputTokens).toBe(75);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('preserves full primary draft/reviews/actual usage on revision cancel, deletes orphaned pre-output logs, and omits $0 failed turn ledger rows (PR #38 regression)', async () => {
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const logsBefore = db.listRoutingDebugLogs(matter.id).length;
+
+    // 1. Pre-output cancel deletes orphaned routing_debug_logs row
+    const abortPre = new AbortController();
+    const fakePre = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakePre.hasLiveCredentials = () => true;
+    fakePre.generateText = vi.fn(async () => {
+      abortPre.abort();
+      throw new TurnCancelledError();
+    });
+    const loopPre = new LegalAgentLoop(db, { llmClient: fakePre });
+    await loopPre.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Draft suppression argument pre-output cancel check.',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+      signal: abortPre.signal,
+    });
+    expect(db.listRoutingDebugLogs(matter.id).length).toBe(logsBefore);
+
+    // 2. Failed primary turn does NOT insert a $0.0000 Actual row into turn_usage_ledger
+    const usageCountBeforeFail = db.listTurnUsage({ matterId: matter.id }).length;
+    const fakeFail = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeFail.hasLiveCredentials = () => true;
+    fakeFail.generateText = vi.fn(async () => {
+      throw new Error('Upstream 503');
+    });
+    const loopFail = new LegalAgentLoop(db, { llmClient: fakeFail });
+    const failTurn = await loopFail.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Draft motion on failing provider.',
+      overrideReviewMode: 'direct_bypass',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+    });
+    expect(failTurn.assistantMessage.content).toContain('Model Call Error');
+    expect(failTurn.assistantMessage.tokenUsage).toBeUndefined();
+    expect(db.listTurnUsage({ matterId: matter.id }).length).toBe(usageCountBeforeFail);
+
+    // 3. Cancelling after 1 token of revision preserves FULL completed primary draft, completed reviews, and isEstimated: false
+    const abortRev = new AbortController();
+    const fullPrimaryDraft =
+      '## I. COMPLETE PRIMARY MOTION\nUnder State v. Sprague, 2003 VT 20, the exit order violated Article 11 [STATE-BWC-0009].';
+    let revCallNum = 0;
+    const fakeRev = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeRev.hasLiveCredentials = () => true;
+    fakeRev.generateText = vi.fn(async (req: { onChunk?: (c: string) => void; userPrompt: string }) => {
+      revCallNum++;
+      if (revCallNum === 1) {
+        req.onChunk?.(fullPrimaryDraft);
+        return {
+          text: fullPrimaryDraft,
+          usedLiveApi: true,
+          providerUsed: 'claude-cli',
+          modelUsed: 'claude-sonnet-5-5',
+          usage: {
+            inputTokens: 1000,
+            outputTokens: 200,
+            cachedTokens: 0,
+            totalTokens: 1200,
+            estimatedCostUSD: 0.006,
+            isEstimated: false,
+          },
+        };
+      }
+      if (req.userPrompt.includes('MANDATORY ADVERSARIAL REVIEW OBJECTIONS TO CURE')) {
+        req.onChunk?.('X');
+        abortRev.abort();
+        throw new TurnCancelledError();
+      }
+      return {
+        text: JSON.stringify({
+          verdict: 'REVISE',
+          severity: 'CRITICAL',
+          objections: [
+            {
+              category: 'RECORD_MISMATCH',
+              location: 'Section I',
+              critique: 'Add deposition citation.',
+              requiredFix: 'Cite DEF-DEP-0018.',
+            },
+          ],
+          dissentingConsiderations: 'Check Rule 15 deposition.',
+        }),
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+        usage: {
+          inputTokens: 500,
+          outputTokens: 100,
+          cachedTokens: 0,
+          totalTokens: 600,
+          estimatedCostUSD: 0.003,
+          isEstimated: false,
+        },
+      };
+    });
+    const loopRev = new LegalAgentLoop(db, { llmClient: fakeRev });
+    const revCancel = await loopRev.runTurn({
+      matterId: matter.id,
+      userPrompt: 'Draft Article 11 motion to suppress.',
+      overrideReviewMode: 'single_critic',
+      overridePrimaryProvider: 'claude-cli',
+      overridePrimaryModel: 'claude-sonnet-5-5',
+      signal: abortRev.signal,
+    });
+    expect(revCancel.cancelled).toBe(true);
+    expect(revCancel.assistantMessage.content).toBe(fullPrimaryDraft);
+    expect(revCancel.assistantMessage.content).not.toBe('X');
+    expect(revCancel.assistantMessage.adversarialReviews.length).toBeGreaterThan(0);
+    expect(revCancel.assistantMessage.citationAudit?.length).toBeGreaterThan(0);
+    const ledgerRow = db.getTurnUsageByMessageId(revCancel.assistantMessage.id);
+    expect(ledgerRow?.isEstimated).toBe(false);
+    expect(ledgerRow?.totalTokens).toBe(1800);
+  });
+
+  it('aligns intent triage + router after prior work product, scopes retryMessageReview to workstream, and preserves latest draft intact in history (PR #38 regression)', async () => {
+    // 1. Intent triage regressions with hasPriorWorkProduct: true
+    expect(
+      MultiLLMClient.classifyTaskIntent(
+        'List all emails where Acme asked to remove the indemnity clause',
+        { hasPriorWorkProduct: true }
+      )
+    ).toBe('lookup_extract');
+    expect(
+      MultiLLMClient.classifyTaskIntent(
+        'Find all dates where the officer cut the BWC audio',
+        { hasPriorWorkProduct: true }
+      )
+    ).toBe('lookup_extract');
+    expect(
+      MultiLLMClient.classifyTaskIntent('What is the latest update on discovery?', {
+        hasPriorWorkProduct: true,
+      })
+    ).toBe('summarize_advisory');
+    expect(
+      MultiLLMClient.classifyTaskIntent(
+        'Find all references to the draft agreement in Exhibit A'
+      )
+    ).toBe('lookup_extract');
+    expect(
+      MultiLLMClient.classifyTaskIntent('Summarize the redline changes in Exhibit 2')
+    ).toBe('summarize_advisory');
+    expect(
+      MultiLLMClient.classifyTaskIntent(
+        'Synthesize the three depositions into a damages analysis'
+      )
+    ).toBe('formal_draft');
+    expect(
+      MultiLLMClient.classifyTaskIntent('Tighten section II', { hasPriorWorkProduct: true })
+    ).toBe('formal_draft');
+
+    // 2. Router respects taskIntent (never downgrades formal_draft even when < 120 chars)
+    const matter = db.getMatter('matter-vt-state-v-thorne')!;
+    const routerLoop = new LegalAgentLoop(db);
+    const synthRoute = await routerLoop.getPrivacyRouter().evaluateAndScrub({
+      matter,
+      userPrompt: 'Synthesize the three depositions into a damages analysis',
+      taskIntent: 'formal_draft',
+      persistLog: false,
+    });
+    expect(synthRoute.selectedTier).toBe('FRONTIER_REASONING');
+    const summaryRoute = await routerLoop.getPrivacyRouter().evaluateAndScrub({
+      matter,
+      userPrompt: 'Please summarize the motion to suppress',
+      taskIntent: 'summarize_advisory',
+      persistLog: false,
+    });
+    expect(summaryRoute.selectedTier).toBe('FAST_ECONOMY');
+
+    // 3. ConversationHistoryBuilder keeps latest 5,000-token draft intact & drops failed user+error pairs
+    const middleMarker = 'UNIQUE_SECTION_II_MIDDLE_CONTENT';
+    const bigDraft = `${'Header line. '.repeat(250)}\n${middleMarker}\n${'Footer line. '.repeat(1400)}`;
+    const now = Date.now();
+    const built = buildScopedConversationHistory(
+      [
+        {
+          id: 'u-ok',
+          matterId: matter.id,
+          role: 'user',
+          content: 'Draft motion',
+          toolCalls: [],
+          adversarialReviews: [],
+          createdAt: new Date(now - 5000).toISOString(),
+        },
+        {
+          id: 'a-big',
+          matterId: matter.id,
+          role: 'assistant',
+          content: bigDraft,
+          category: 'WORK_PRODUCT',
+          toolCalls: [],
+          adversarialReviews: [],
+          createdAt: new Date(now - 4000).toISOString(),
+        },
+        {
+          id: 'u-failed',
+          matterId: matter.id,
+          role: 'user',
+          content: 'FAILED_USER_PROMPT_SHOULD_DROP',
+          toolCalls: [],
+          adversarialReviews: [],
+          createdAt: new Date(now - 3000).toISOString(),
+        },
+        {
+          id: 'a-failed',
+          matterId: matter.id,
+          role: 'assistant',
+          content: '### Model Call Error — Timeout',
+          toolCalls: [],
+          adversarialReviews: [],
+          createdAt: new Date(now - 2000).toISOString(),
+        },
+      ],
+      { maxTokens: 8000 }
+    );
+    const joinedBuilt = built.messages.map((m) => m.content).join('\n');
+    expect(joinedBuilt).toContain(middleMarker);
+    expect(joinedBuilt).not.toContain('FAILED_USER_PROMPT_SHOULD_DROP');
+    expect(joinedBuilt).not.toContain('Model Call Error');
+
+    // 4. retryMessageReview strictly uses listWorkstreamMessages (never pulls sibling Case Issue prompt)
+    db.insertIssue({
+      id: 'issue-other-secret',
+      matterId: matter.id,
+      title: 'Other Issue',
+      practiceArea: 'vt_bail_conditions',
+      status: 'open',
+      createdAt: new Date(now - 10000).toISOString(),
+      updatedAt: new Date(now - 10000).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-primary-orig',
+      matterId: matter.id,
+      role: 'user',
+      content: 'PRIMARY_WORKSTREAM_USER_PROMPT',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 9000).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-sibling-leak',
+      matterId: matter.id,
+      issueId: 'issue-other-secret',
+      role: 'user',
+      content: 'SIBLING_ISSUE_SECRET_PROMPT_XYZ',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 8500).toISOString(),
+    });
+    db.insertMessage({
+      id: 'msg-primary-target',
+      matterId: matter.id,
+      role: 'assistant',
+      content: 'Summary answer citing [STATE-0003].',
+      category: 'ADVISORY',
+      toolCalls: [],
+      adversarialReviews: [],
+      createdAt: new Date(now - 8000).toISOString(),
+    });
+    const seenCriticPrompts: string[] = [];
+    const fakeCritic = Object.create(MultiLLMClient.prototype) as MultiLLMClient;
+    fakeCritic.hasLiveCredentials = () => true;
+    fakeCritic.generateText = vi.fn(async (req: { userPrompt: string }) => {
+      seenCriticPrompts.push(req.userPrompt);
+      return {
+        text: JSON.stringify({
+          verdict: 'APPROVE',
+          severity: 'NONE',
+          objections: [],
+          dissentingConsiderations: 'Clean.',
+        }),
+        usedLiveApi: true,
+        providerUsed: 'claude-cli',
+        modelUsed: 'claude-sonnet-5-5',
+      };
+    });
+    const retryLoop = new LegalAgentLoop(db, { llmClient: fakeCritic });
+    await retryLoop.retryMessageReview({
+      matterId: matter.id,
+      messageId: 'msg-primary-target',
+    });
+    expect(seenCriticPrompts.join('\n')).toContain('PRIMARY_WORKSTREAM_USER_PROMPT');
+    expect(seenCriticPrompts.join('\n')).not.toContain('SIBLING_ISSUE_SECRET_PROMPT_XYZ');
   });
 });

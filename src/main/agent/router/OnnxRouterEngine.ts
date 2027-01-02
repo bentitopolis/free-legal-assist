@@ -1,4 +1,4 @@
-import { RouteTier } from '../../../shared/types';
+import { RouteTier, TaskIntentClass } from '../../../shared/types';
 
 export interface ComplexityClassificationResult {
   inferredIntent: string;
@@ -18,14 +18,28 @@ export class OnnxRouterEngine {
   public async classify(params: {
     userPrompt: string;
     corpusExcerpt?: string;
+    hasPriorWorkProduct?: boolean;
+    taskIntent?: TaskIntentClass;
   }): Promise<ComplexityClassificationResult> {
-    const { userPrompt, corpusExcerpt = '' } = params;
-    return this.deterministicLegalClassifier(userPrompt, corpusExcerpt);
+    const {
+      userPrompt,
+      corpusExcerpt = '',
+      hasPriorWorkProduct = false,
+      taskIntent,
+    } = params;
+    return this.deterministicLegalClassifier(
+      userPrompt,
+      corpusExcerpt,
+      hasPriorWorkProduct,
+      taskIntent
+    );
   }
 
   private deterministicLegalClassifier(
     userPrompt: string,
-    corpusExcerpt: string
+    corpusExcerpt: string,
+    hasPriorWorkProduct = false,
+    taskIntent?: TaskIntentClass
   ): ComplexityClassificationResult {
     const combined = `${userPrompt} ${corpusExcerpt}`.toLowerCase();
     const promptLower = userPrompt.toLowerCase();
@@ -42,10 +56,54 @@ export class OnnxRouterEngine {
       promptLower.includes('public domain format') ||
       promptLower.includes('verify citation');
 
-    const isSubstantiveDraftOrPleading =
-      /\b(draft|write|prepare|compose|redline|revise|argue|challenge|audit|analyze|complaint|motion|brief|memorandum|memo|petition|pleading|demand letter|summary judgment|counterclaim|answer|objection|suppress|dismiss|exit order|art\.\s*11|article\s*11|unconstitutional)\b/i.test(
+    const isIterativeDraftRefinement =
+      !isCitationFormat &&
+      (/\b(section\s+[ivx0-9]+|count\s+[ivx0-9]+|paragraph\s+\d+|prayer for relief|caption|argument\s+[ivx0-9]+)\b/i.test(
+        promptLower
+      ) ||
+        hasPriorWorkProduct) &&
+      /\b(tighten|shorten|expand|condense|trim|reword|strengthen|polish|incorporate|remove|delete|replace|fix|update|rewrite|edit|add)\b/i.test(
         promptLower
       );
+
+    // Align with MultiLLMClient.classifyTaskIntent() when caller supplies taskIntent
+    if (
+      !isCitationFormat &&
+      (taskIntent === 'lookup_extract' || taskIntent === 'summarize_advisory')
+    ) {
+      const isLookup = taskIntent === 'lookup_extract';
+      return {
+        inferredIntent: taskIntent,
+        onnxComplexityScore: isLookup ? 0.24 : 0.3,
+        onnxLogits: {
+          LOCAL_PRIVATE: 0,
+          FAST_ECONOMY: isLookup ? 0.78 : 0.74,
+          FRONTIER_REASONING: isLookup ? 0.22 : 0.26,
+        },
+        decisionReason: isLookup
+          ? 'Targeted record lookup / extraction suited for fast single-pass model'
+          : 'Focused summary or advisory inquiry suited for fast economy model',
+        recommendedTier: 'FAST_ECONOMY',
+      };
+    }
+
+    const isSubstantiveDraftOrPleading =
+      taskIntent === 'formal_draft' ||
+      isIterativeDraftRefinement ||
+      /\b(draft|write|prepare|compose|redline|revise|rewrite|argue|challenge|audit|analyze|complaint|motion|brief|memorandum|memo|petition|pleading|demand letter|summary judgment|counterclaim|answer|objection|suppress|dismiss|exit order|art\.\s*11|article\s*11|unconstitutional)\b/i.test(
+        promptLower
+      );
+
+    const isLookupExtractPrompt =
+      !isSubstantiveDraftOrPleading &&
+      /^(find|list|extract|locate|pull|identify|enumerate|quote|pinpoint|search for|look up|show all|give me all|count all|what dates|which exhibits|where does)\b/i.test(
+        promptLower.trim()
+      );
+
+    const isSummarizePrompt =
+      !isSubstantiveDraftOrPleading &&
+      !isLookupExtractPrompt &&
+      /\b(summarize|summary|tl;?dr|bullets?|overview|explain)\b/i.test(promptLower);
 
     const isSimpleStatuteOrRule =
       !isSubstantiveDraftOrPleading &&
@@ -54,16 +112,28 @@ export class OnnxRouterEngine {
         promptLower.includes('rule 12 deadline') ||
         promptLower.includes('filing deadline') ||
         promptLower.includes('standard of review') ||
+        isLookupExtractPrompt ||
+        isSummarizePrompt ||
         promptLen < 120);
 
     if (isCitationFormat || isSimpleStatuteOrRule) {
-      const intent = isCitationFormat ? 'format_citation' : 'vt_procedural_lookup';
+      const intent = isCitationFormat
+        ? 'format_citation'
+        : isLookupExtractPrompt
+        ? 'lookup_extract'
+        : isSummarizePrompt
+        ? 'summarize_advisory'
+        : 'vt_procedural_lookup';
       const score = isCitationFormat ? 0.18 : 0.32;
       const economyLogit = isCitationFormat ? 0.82 : 0.74;
       const frontierLogit = Number((1 - economyLogit).toFixed(3));
 
       const reason = isCitationFormat
         ? 'Bluebook and court citation verification rule check'
+        : isLookupExtractPrompt
+        ? 'Targeted record lookup / extraction suited for fast single-pass model'
+        : isSummarizePrompt
+        ? 'Focused summary or advisory inquiry suited for fast economy model'
         : 'Procedural rule and single-statutory requirement analysis suited for fast economy model';
 
       return {
@@ -76,6 +146,21 @@ export class OnnxRouterEngine {
         },
         decisionReason: reason,
         recommendedTier: 'FAST_ECONOMY',
+      };
+    }
+
+    if (isIterativeDraftRefinement) {
+      return {
+        inferredIntent: 'draft_revision',
+        onnxComplexityScore: 0.84,
+        onnxLogits: {
+          LOCAL_PRIVATE: 0,
+          FAST_ECONOMY: 0.16,
+          FRONTIER_REASONING: 0.84,
+        },
+        decisionReason:
+          'Iterative substantive drafting revision — preserved on frontier reasoning tier',
+        recommendedTier: 'FRONTIER_REASONING',
       };
     }
 
